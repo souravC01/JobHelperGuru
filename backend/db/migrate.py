@@ -19,7 +19,7 @@ def get_sqlalchemy_url(
     if raw:
         if raw.startswith("postgres://"):
             return raw.replace("postgres://", "postgresql://", 1)
-        if raw.startswith("postgresql://") or raw.startswith("sqlite:"):
+        if raw.startswith(("postgresql://", "postgresql+", "sqlite:")):
             return raw
         # Fallback if a plain filesystem path was passed as database_url.
         return f"sqlite:///{Path(raw).resolve().as_posix()}"

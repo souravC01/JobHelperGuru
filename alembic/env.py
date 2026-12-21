@@ -15,7 +15,9 @@ target_metadata = None
 def _get_url() -> str:
     url = config.get_main_option("sqlalchemy.url") or os.getenv("DATABASE_URL") or ""
     if url.startswith("postgres://"):
-        url = url.replace("postgres://", "postgresql://", 1)
+        return "postgresql+psycopg2://" + url[len("postgres://"):]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://"):]
     return url
 
 

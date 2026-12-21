@@ -107,6 +107,14 @@ def test_get_sqlalchemy_url_normalization(tmp_path):
         get_sqlalchemy_url(database_url="postgresql://user:pass@localhost:5432/db")
         == "postgresql://user:pass@localhost:5432/db"
     )
+    assert (
+        get_sqlalchemy_url(database_url="postgresql+psycopg2://user:pass@localhost:5432/db")
+        == "postgresql+psycopg2://user:pass@localhost:5432/db"
+    )
+    assert (
+        get_sqlalchemy_url(database_url="postgresql+asyncpg://user:pass@localhost:5432/db")
+        == "postgresql+asyncpg://user:pass@localhost:5432/db"
+    )
     db_file = tmp_path / "nested" / "app.db"
     assert get_sqlalchemy_url(db_path=str(db_file)) == f"sqlite:///{db_file.resolve().as_posix()}"
     assert get_sqlalchemy_url(db_path=":memory:") == "sqlite:///:memory:"
@@ -505,3 +513,85 @@ def test_sqlite_engine_wal_foreign_keys_and_cascades(tmp_path):
     mem_engine = DatabaseEngine(db_path=":memory:", force_sqlite=True)
     with mem_engine.cursor() as cur:
         assert cur.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+
+
+def test_alembic_online_postgresql_uses_psycopg2_driver(monkeypatch):
+    import importlib.util
+    import alembic.context as alembic_context
+    import sqlalchemy
+
+    env_path = Path(__file__).resolve().parents[1] / "alembic" / "env.py"
+    real_engine_from_config = sqlalchemy.engine_from_config
+    captured = []
+
+    class FakeContext:
+        def __init__(self, url: str):
+            self.attributes = {}
+            self.config_file_name = None
+            self.config_ini_section = "alembic"
+            self._url = url
+            self.config = self
+
+        def get_main_option(self, key: str):
+            if key == "sqlalchemy.url":
+                return self._url
+            return None
+
+        def get_section(self, name: str):
+            return {"sqlalchemy.url": self._url}
+
+        def is_offline_mode(self):
+            return False
+
+        def configure(self, **kwargs):
+            pass
+
+        def begin_transaction(self):
+            return MagicMock(__enter__=MagicMock(return_value=None), __exit__=MagicMock(return_value=False))
+
+        def run_migrations(self):
+            pass
+
+    def spy_engine_from_config(configuration, prefix="sqlalchemy.", **kwargs):
+        engine = real_engine_from_config(configuration, prefix=prefix, **kwargs)
+        captured.append((configuration.get(f"{prefix}url"), engine.dialect.name, engine.dialect.driver))
+        engine.dispose()
+        fake_connectable = MagicMock()
+        fake_connectable.connect.return_value = MagicMock(
+            __enter__=MagicMock(return_value=MagicMock()),
+            __exit__=MagicMock(return_value=False),
+        )
+        return fake_connectable
+
+    monkeypatch.setattr(sqlalchemy, "engine_from_config", spy_engine_from_config)
+
+    for raw_url in ("postgresql://u:p@localhost/db", "postgres://u:p@localhost/db"):
+        fake_ctx = FakeContext(raw_url)
+        monkeypatch.setattr(alembic_context, "config", fake_ctx, raising=False)
+        monkeypatch.setattr(alembic_context, "is_offline_mode", fake_ctx.is_offline_mode, raising=False)
+        monkeypatch.setattr(alembic_context, "configure", fake_ctx.configure, raising=False)
+        monkeypatch.setattr(alembic_context, "begin_transaction", fake_ctx.begin_transaction, raising=False)
+        monkeypatch.setattr(alembic_context, "run_migrations", fake_ctx.run_migrations, raising=False)
+
+        spec = importlib.util.spec_from_file_location("alembic_env_test", str(env_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        assert mod._get_url() == "postgresql+psycopg2://u:p@localhost/db"
+
+    assert captured == [
+        ("postgresql+psycopg2://u:p@localhost/db", "postgresql", "psycopg2"),
+        ("postgresql+psycopg2://u:p@localhost/db", "postgresql", "psycopg2"),
+    ]
+
+    # Explicit postgresql+<driver>:// URLs are left untouched.
+    explicit_ctx = FakeContext("postgresql+asyncpg://u:p@localhost/db")
+    monkeypatch.setattr(alembic_context, "config", explicit_ctx, raising=False)
+    monkeypatch.setattr(alembic_context, "is_offline_mode", lambda: True, raising=False)
+    monkeypatch.setattr(alembic_context, "configure", explicit_ctx.configure, raising=False)
+    monkeypatch.setattr(alembic_context, "begin_transaction", explicit_ctx.begin_transaction, raising=False)
+    monkeypatch.setattr(alembic_context, "run_migrations", explicit_ctx.run_migrations, raising=False)
+    spec = importlib.util.spec_from_file_location("alembic_env_explicit_test", str(env_path))
+    explicit_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(explicit_mod)
+    assert explicit_mod._get_url() == "postgresql+asyncpg://u:p@localhost/db"
