@@ -16,6 +16,13 @@ from backend.repositories.tailor import TailorRepository
 from backend.repositories.vault import VaultRepository
 from backend.services.ai_engine import AIEngine, parse_needs_clarification, sanitize_dashes
 from backend.services.bulletcraft import (
+    _ALIAS_TO_CANONICAL,
+    _DECIMAL_RE,
+    _DOTTED_ABBREV_RE,
+    _DOTTED_INITIALS_RE,
+    _DOTTED_TECH_RE,
+    _HONORIFIC_ABBREV_RE,
+    _VERSION_RE,
     TECH_ALIAS_FAMILIES,
     _find_tech_spans,
     detect_unverified_technologies,
@@ -23,11 +30,15 @@ from backend.services.bulletcraft import (
 )
 
 MAX_QUESTION_CHARS = 2000
+MAX_TONE_CHARS = 40
+
+_SKILL_ITEM_SPLIT_RE = re.compile(r"[,;|\n]+")
 
 _SALARY_PATTERN = (
     r"\b(?:"
     r"salary\s+(?:expectation|expectations|requirement|requirements|range|target|history)"
     r"|(?:desired|expected|target|current|minimum|preferred)\s+"
+    r"(?:(?:total|annual|base|target|yearly|monthly|gross|net)\s+)?"
     r"(?:salary|compensation|pay|(?:hourly|daily|bill|pay)\s+rate|ctc|base\s+salary)"
     r"|compensation\s+(?:expectation|expectations|requirement|requirements|range)"
     r"|pay\s+(?:expectation|expectations|range)"
@@ -47,6 +58,8 @@ _WORK_AUTH_PATTERN = (
     r"|visa\s+status"
     r"|immigration\s+status"
     r"|citizenship\s+status"
+    r"|u\.?s\.?\s+citizen(?:ship)?"
+    r"|permanent\s+resident"
     r"|h-?1b|f-?1|tn\s+visa|green\s+card"
     r"|(?:opt|cpt)\s+(?:visa|status|ead|authorization|work\s+authorization)"
     r")\b"
@@ -58,7 +71,7 @@ _START_DATE_PATTERN = (
     r"|notice\s+period"
     r"|when\s+(?:can|could|are)\s+you\s+(?:available\s+to\s+)?(?:start|join|begin)"
     r"|how\s+soon\s+(?:can|could)\s+you\s+(?:start|join)"
-    r"|earliest\s+availability"
+    r"|(?:your|earliest)\s+availability"
     r"|date\s+available"
     r"|join\s+date"
     r")\b"
@@ -67,6 +80,7 @@ _START_DATE_PATTERN = (
 _RELOCATION_PATTERN = (
     r"\b(?:"
     r"(?:willing|open|able)\s+to\s+relocat(?:e|ing)"
+    r"|(?:can|could|would|are)\s+you\s+(?:(?:willing|able|open)\s+to\s+)?relocat(?:e|ing)"
     r"|open\s+to\s+relocation"
     r"|relocation\s+(?:preference|preferences|assistance)"
     r"|require\s+relocation"
@@ -77,6 +91,7 @@ _RELOCATION_PATTERN = (
 _REFERENCES_PATTERN = (
     r"\b(?:"
     r"professional\s+references?"
+    r"|your\s+(?:professional\s+)?references"
     r"|(?:provide|list|share|supply)\s+(?:(?:\d+|one|two|three|four|five|your|professional|work|former|manager|supervisor|contact)\s+){0,2}references"
     r"|list\s+of\s+(?:your\s+)?(?:professional\s+)?references"
     r"|reference\s+contacts?"
@@ -90,6 +105,7 @@ _CLEARANCE_PATTERN = (
     r"security\s+clearance"
     r"|active\s+clearance"
     r"|clearance\s+level"
+    r"|(?:hold|have|possess)\s+(?:(?:a|an|active)\s+)?(?:security\s+)?clearance"
     r"|top\s+secret"
     r"|secret\s+clearance"
     r"|ts/sci"
@@ -119,14 +135,67 @@ UNKNOWN_PERSONAL_FACT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_COMPOUND_NON_AUTH_PROMPT_RE = re.compile(
-    r"\b(?:why\s+do\s+you|why\s+are\s+you|describe\s+|tell\s+(?:us|me)\s+|explain\s+)\b",
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?\n;]+")
+_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"[,:]|\s+-\s+|\b(?:but|however|although|whereas|yet|while)\b",
     re.IGNORECASE,
 )
 
-_NEGATION_CUE_RE = re.compile(
-    r"\b(?:not|no|never|without|lack|lacking|limited|unfamiliar|yet\s+to|"
-    r"haven't|hasn't|didn't|don't|have\s+not|has\s+not|did\s+not|do\s+not)\b",
+_EXPLICIT_PRE_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"(?:do\s+not|don't|have\s+not|haven't|has\s+not|hasn't|did\s+not|didn't)\s+"
+    r"(?:yet\s+)?(?:"
+    r"have\s+(?:(?:any|direct|hands-on|production|professional|prior|formal)\s+){0,3}"
+    r"(?:experience|exposure|background|knowledge|familiarity)"
+    r"|use|used|work|worked|build|built|deploy|deployed|implement|implemented|manage|managed|utilize|utilized"
+    r")"
+    r"|never\s+(?:used|worked|built|deployed|implemented|managed|utilized|"
+    r"had\s+(?:(?:any|direct|hands-on|production|prior)\s+){0,2}(?:experience|exposure))"
+    r"|no\s+(?:(?:prior|direct|hands-on|production|professional|formal)\s+){0,3}"
+    r"(?:experience|exposure|background|knowledge|familiarity|work)"
+    r"|not\s+(?:yet\s+)?(?:used|worked|built|deployed|implemented|experienced|familiar|proficient)"
+    r"|without\s+(?:(?:any|prior|direct|hands-on|production)\s+){0,2}"
+    r"(?:experience|exposure|using|working|having\s+used)"
+    r"|lack(?:s|ing|ed)?\s+(?:(?:any|direct|hands-on|production|prior)\s+){0,2}"
+    r"(?:experience|exposure|familiarity|background)"
+    r"|limited\s+(?:(?:prior|direct|hands-on|production)\s+){0,2}"
+    r"(?:experience|exposure|familiarity)"
+    r"|unfamiliar\s+with"
+    r"|yet\s+to\s+(?:use|work\s+with|deploy|build\s+with)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BRACKETED_NEGATION_LEAD_RE = re.compile(
+    r"\b(?:(?:do\s+not|don't|have\s+not|haven't)\s+have|have\s+no|no|lack(?:s|ing|ed)?|limited)\s+"
+    r"(?:(?:any|prior|direct|hands-on|production|professional|formal|extensive)\s+){0,3}$",
+    re.IGNORECASE,
+)
+_BRACKETED_NEGATION_TAIL_RE = re.compile(
+    r"^\s+(?:experience|exposure|background|knowledge|familiarity|skills?|expertise)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_POST_NEGATION_RE = re.compile(
+    r"^\s*(?:is|was)\s+(?:"
+    r"not\s+(?:a\s+(?:tool|technology|framework|language|platform|skill|system)|something|one)\s+"
+    r"(?:that\s+)?I\s+(?:have\s+|ever\s+)?(?:used|worked\s+with|built\s+with|deployed)"
+    r"|something\s+I\s+(?:do\s+not|don't|have\s+not|haven't|never)\s+"
+    r"(?:used?|worked?\s+with|built\s+with|deployed?|have\s+(?:experience|exposure)\s+(?:with|in))"
+    r"|not\s+(?:in\s+my\s+background|part\s+of\s+my\s+experience)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SECONDARY_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:,\s*(?:and|also|plus)\s+|\s+(?:and|also|plus)\s+|,\s+)",
+    re.IGNORECASE,
+)
+_INTERROGATIVE_OR_IMPERATIVE_RE = re.compile(
+    r"\b(?:"
+    r"what|why|how|where|when|which|who|"
+    r"describe|summarize|explain|tell|share|list|provide|outline|discuss|elaborate|highlight|walk"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -161,22 +230,110 @@ def _is_bullet_verified(bullet: DraftBullet) -> bool:
     return bool(bullet.user_confirmed)
 
 
+def _skill_fact_items(value_text: str) -> Set[str]:
+    """Extract normalized list items from an explicit skill/tool vault fact."""
+    cleaned = sanitize_dashes(value_text or "")
+    items: Set[str] = set()
+    for chunk in _SKILL_ITEM_SPLIT_RE.split(cleaned):
+        item = " ".join(chunk.split()).strip()
+        if not item:
+            continue
+        items.add(item.casefold())
+        if ":" in item:
+            _, after = item.split(":", 1)
+            after_clean = " ".join(after.split()).strip()
+            if after_clean:
+                items.add(after_clean.casefold())
+    return items
+
+
+def _is_skill_evidenced(
+    skill_text: str,
+    approved_fact_texts: Sequence[str],
+    approved_skill_items: Set[str],
+) -> bool:
+    """Verify an individual draft skill is still supported by current approved Vault facts."""
+    clean = _collapse_sanitized(skill_text)
+    if not clean:
+        return False
+
+    canonical = _ALIAS_TO_CANONICAL.get(clean.casefold())
+    if canonical is not None:
+        return not detect_unverified_technologies(canonical, list(approved_fact_texts))
+
+    if detect_unverified_technologies(clean, list(approved_fact_texts)):
+        return False
+    return clean.casefold() in approved_skill_items
+
+
+def _mask_non_boundary_periods(text: str) -> str:
+    """Replace periods inside dotted tech names, decimals, versions, and abbreviations
+    with same-length underscores so sentence splitting preserves exact character offsets."""
+    masked = text
+    for pattern in (
+        _DOTTED_TECH_RE,
+        _VERSION_RE,
+        _DECIMAL_RE,
+        _DOTTED_ABBREV_RE,
+        _HONORIFIC_ABBREV_RE,
+        _DOTTED_INITIALS_RE,
+    ):
+        masked = pattern.sub(lambda m: m.group(0).replace(".", "_"), masked)
+    return masked
+
+
+def _split_sentences_preserving_dotted_tokens(text: str) -> List[str]:
+    if not text:
+        return []
+    masked = _mask_non_boundary_periods(text)
+    sentences: List[str] = []
+    pos = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(masked):
+        chunk = text[pos : match.start()].strip()
+        if chunk:
+            sentences.append(chunk)
+        pos = match.end()
+    tail = text[pos:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences
+
+
+def _is_span_explicitly_negated(subclause: str, start: int, end: int) -> bool:
+    prefix = subclause[max(0, start - 80) : start]
+    suffix = subclause[end : end + 80]
+
+    if _EXPLICIT_PRE_NEGATION_RE.search(prefix):
+        return True
+    if _BRACKETED_NEGATION_LEAD_RE.search(prefix) and _BRACKETED_NEGATION_TAIL_RE.search(suffix):
+        return True
+    if _EXPLICIT_POST_NEGATION_RE.search(suffix):
+        return True
+    return False
+
+
 def _filter_affirmatively_claimed_tools(
     text: str, unverified_tools: Sequence[str]
 ) -> List[str]:
-    """Return unverified technologies that appear in affirmative (non-negated) clauses."""
+    """Return unverified technologies that appear in affirmative (non-negated) sub-clauses."""
     if not text or not unverified_tools:
         return []
-    clauses = re.split(r"[.!?\n;]+", text)
+
+    subclauses: List[str] = []
+    for sentence in _split_sentences_preserving_dotted_tokens(text):
+        for part in _SUBCLAUSE_SPLIT_RE.split(sentence):
+            stripped = part.strip()
+            if stripped:
+                subclauses.append(stripped)
+
     flagged: List[str] = []
     for canonical in unverified_tools:
         aliases = TECH_ALIAS_FAMILIES.get(canonical, (canonical,))
         found_affirmative = False
-        for clause in clauses:
+        for subclause in subclauses:
             for alias in aliases:
-                for start, _ in _find_tech_spans(clause, alias):
-                    prefix = clause[max(0, start - 60) : start].rsplit(",", 1)[-1]
-                    if not _NEGATION_CUE_RE.search(prefix):
+                for start, end in _find_tech_spans(subclause, alias):
+                    if not _is_span_explicitly_negated(subclause, start, end):
                         found_affirmative = True
                         break
                 if found_affirmative:
@@ -188,6 +345,34 @@ def _filter_affirmatively_claimed_tools(
     return flagged
 
 
+def _is_pure_work_auth_question(question: str) -> bool:
+    """Return True ONLY if the question is purely about work authorization / visa status
+    and contains no second non-auth question, clause, interrogative, or imperative."""
+    if not _WORK_AUTH_RE.search(question):
+        return False
+    if question.count("?") > 1:
+        return False
+
+    sentences = _split_sentences_preserving_dotted_tokens(question)
+    if len(sentences) > 1:
+        for sentence in sentences:
+            if not _WORK_AUTH_RE.search(sentence):
+                return False
+
+    for sentence in sentences:
+        parts = [p.strip() for p in _SECONDARY_CLAUSE_SPLIT_RE.split(sentence) if p.strip()]
+        if len(parts) <= 1:
+            continue
+        for part in parts:
+            if _WORK_AUTH_RE.search(part):
+                continue
+            if _INTERROGATIVE_OR_IMPERATIVE_RE.search(part):
+                return False
+            if len(part.split()) >= 4:
+                return False
+    return True
+
+
 def _detect_missing_personal_facts(
     question: str,
     snapshot: ApprovedVaultSnapshot,
@@ -195,7 +380,7 @@ def _detect_missing_personal_facts(
 ) -> Tuple[List[str], bool]:
     """Identify personal facts requested by question that are missing from Vault/profile.
 
-    Returns (missing_prompts, matched_local_work_auth_only).
+    Returns (missing_prompts, matched_work_auth).
     """
     evidence_blob = "\n".join(text for text in evidence_texts if text)
     missing: List[str] = []
@@ -272,10 +457,34 @@ class OutreachV3Service:
         snapshot: ApprovedVaultSnapshot,
     ) -> Tuple[Dict[str, Any], List[str], Set[str]]:
         """Extract strictly non-PII verified draft bullets, approved skills, and entry titles/orgs."""
-        valid_fact_ids: Set[str] = {fact.fact_id for fact in snapshot.facts}
+        valid_fact_ids: Set[str] = set()
+        approved_skills: List[Dict[str, Any]] = []
+        approved_facts: List[Dict[str, Any]] = []
+        approved_fact_texts: List[str] = []
+        approved_skill_items: Set[str] = set()
         evidence_texts: List[str] = []
 
-        # Collect verified/user-confirmed placeholder-free bullets by entry_id from draft sections
+        # 1. Build valid_fact_ids and approved facts strictly excluding placeholder facts
+        for fact in snapshot.facts:
+            clean_val = _collapse_sanitized(fact.value_text)
+            if not clean_val or has_unfilled_placeholder(clean_val):
+                continue
+            valid_fact_ids.add(fact.fact_id)
+            approved_fact_texts.append(clean_val)
+            evidence_texts.append(clean_val)
+            fact_payload = {
+                "fact_id": fact.fact_id,
+                "entry_id": fact.entry_id,
+                "kind": fact.kind,
+                "value_text": clean_val,
+            }
+            approved_facts.append(fact_payload)
+            if fact.kind in {"skill", "tool"}:
+                approved_skills.append(fact_payload)
+                approved_skill_items.update(_skill_fact_items(clean_val))
+
+        # 2. Collect verified/user-confirmed placeholder-free bullets by entry_id.
+        # Non-user_confirmed bullets MUST cite at least one still-approved Vault fact.
         verified_bullets_by_entry: Dict[str, List[Dict[str, Any]]] = {}
         draft_entries_by_id: Dict[str, DraftSectionEntry] = {}
 
@@ -290,10 +499,12 @@ class OutreachV3Service:
                 for bullet in entry.bullets:
                     if not _is_bullet_verified(bullet):
                         continue
+                    safe_fids = [fid for fid in bullet.fact_ids if fid in valid_fact_ids]
+                    if not bullet.user_confirmed and not safe_fids:
+                        continue
                     clean_text = _collapse_sanitized(bullet.text)
                     if not clean_text:
                         continue
-                    safe_fids = [fid for fid in bullet.fact_ids if fid in valid_fact_ids]
                     verified_bullets_by_entry.setdefault(entry.entry_id, []).append(
                         {
                             "text": clean_text,
@@ -302,24 +513,29 @@ class OutreachV3Service:
                     )
                     evidence_texts.append(clean_text)
 
-        # Approved skills from draft.sections.skills (grounded to valid_fact_ids)
+        # 3. Filter draft.sections.skills against current approved Vault facts
         draft_skill_groups: List[Dict[str, Any]] = []
         for group in draft.sections.skills:
             safe_fids = [fid for fid in group.fact_ids if fid in valid_fact_ids]
-            clean_skills = [_collapse_sanitized(s) for s in group.skills if _collapse_sanitized(s)]
-            if not clean_skills:
+            if not safe_fids:
+                continue
+            verified_skills = [
+                _collapse_sanitized(skill)
+                for skill in group.skills
+                if _is_skill_evidenced(skill, approved_fact_texts, approved_skill_items)
+            ]
+            if not verified_skills:
                 continue
             draft_skill_groups.append(
                 {
                     "category": _collapse_sanitized(group.category),
-                    "skills": clean_skills,
+                    "skills": verified_skills,
                     "fact_ids": safe_fids,
                 }
             )
-            if safe_fids:
-                evidence_texts.extend(clean_skills)
+            evidence_texts.extend(verified_skills)
 
-        # Approved entries (strictly non-PII: id, kind, title, organization only)
+        # 4. Approved entries (strictly non-PII: id, kind, title, organization only)
         entries_payload: List[Dict[str, Any]] = []
         seen_entry_ids: Set[str] = set()
         for vault_entry in snapshot.entries:
@@ -340,9 +556,9 @@ class OutreachV3Service:
                 }
             )
 
-        # Include any draft entries whose bullets are verified even if not in snapshot.entries
+        # Include orphan draft entries ONLY when they still have surviving verified bullets
         for entry_id, bullets in verified_bullets_by_entry.items():
-            if entry_id in seen_entry_ids:
+            if entry_id in seen_entry_ids or not bullets:
                 continue
             draft_entry = draft_entries_by_id[entry_id]
             clean_title = _collapse_sanitized(draft_entry.title)
@@ -360,23 +576,6 @@ class OutreachV3Service:
                     "verified_bullets": bullets,
                 }
             )
-
-        approved_skills: List[Dict[str, Any]] = []
-        approved_facts: List[Dict[str, Any]] = []
-        for fact in snapshot.facts:
-            clean_val = _collapse_sanitized(fact.value_text)
-            if not clean_val or has_unfilled_placeholder(clean_val):
-                continue
-            evidence_texts.append(clean_val)
-            fact_payload = {
-                "fact_id": fact.fact_id,
-                "entry_id": fact.entry_id,
-                "kind": fact.kind,
-                "value_text": clean_val,
-            }
-            approved_facts.append(fact_payload)
-            if fact.kind in {"skill", "tool"}:
-                approved_skills.append(fact_payload)
 
         non_pii_context: Dict[str, Any] = {
             "skills": draft_skill_groups,
@@ -421,10 +620,17 @@ class OutreachV3Service:
         if not subject_line:
             fallback_parts = [
                 part
-                for part in (sanitize_dashes(posting.title).strip(), sanitize_dashes(posting.company).strip())
+                for part in (
+                    sanitize_dashes(posting.title).strip(),
+                    sanitize_dashes(posting.company).strip(),
+                )
                 if part
             ]
-            subject_line = f"Application: {' - '.join(fallback_parts)}" if fallback_parts else "Job Application"
+            subject_line = (
+                f"Application: {' - '.join(fallback_parts)}"
+                if fallback_parts
+                else "Job Application"
+            )
 
         raw_paragraphs = raw_output.get("paragraphs")
         if isinstance(raw_paragraphs, list):
@@ -484,12 +690,24 @@ class OutreachV3Service:
         if len(clean_question) > MAX_QUESTION_CHARS:
             raise ValueError(f"Question must be {MAX_QUESTION_CHARS} characters or fewer.")
 
-        if word_limit is not None and (isinstance(word_limit, bool) or not isinstance(word_limit, int) or word_limit <= 0):
+        if word_limit is not None and (
+            isinstance(word_limit, bool) or not isinstance(word_limit, int) or word_limit <= 0
+        ):
             raise ValueError("word_limit must be a positive integer.")
-        if char_limit is not None and (isinstance(char_limit, bool) or not isinstance(char_limit, int) or char_limit <= 0):
+        if char_limit is not None and (
+            isinstance(char_limit, bool) or not isinstance(char_limit, int) or char_limit <= 0
+        ):
             raise ValueError("char_limit must be a positive integer.")
 
-        clean_tone = (tone or "professional").strip().lower() or "professional"
+        if tone is None:
+            clean_tone = "professional"
+        elif not isinstance(tone, str):
+            raise ValueError("tone must be a string.")
+        else:
+            clean_tone = _collapse_sanitized(tone).lower() or "professional"
+            if len(clean_tone) > MAX_TONE_CHARS:
+                raise ValueError(f"tone must be {MAX_TONE_CHARS} characters or fewer.")
+
         constraints: Dict[str, Any] = {"tone": clean_tone}
         if word_limit is not None:
             constraints["word_limit"] = word_limit
@@ -525,11 +743,8 @@ class OutreachV3Service:
             )
 
         local_work_auth = _collapse_sanitized(snapshot.contact_profile.work_authorization or "")
-        if (
-            matched_work_auth
-            and local_work_auth
-            and not _COMPOUND_NON_AUTH_PROMPT_RE.search(clean_question)
-        ):
+        is_pure_work_auth = matched_work_auth and _is_pure_work_auth_question(clean_question)
+        if is_pure_work_auth and local_work_auth:
             local_answer = (
                 local_work_auth
                 if local_work_auth.endswith((".", "!", "?"))
@@ -553,20 +768,27 @@ class OutreachV3Service:
                 "Approve at least one fact in your Vault or confirm a draft bullet before drafting application answers."
             )
 
+        is_hybrid_work_auth = matched_work_auth and bool(local_work_auth) and not is_pure_work_auth
+        llm_constraints = dict(constraints)
+        unknown_personal_facts = [
+            "salary or compensation expectations",
+            "earliest start date or notice period",
+            "relocation or travel preferences",
+            "professional references",
+            "GPA (unless explicitly present in candidate_context)",
+            "security clearance (unless explicitly present in candidate_context)",
+        ]
+        if is_hybrid_work_auth:
+            llm_constraints["work_authorization_handled_locally"] = True
+        else:
+            unknown_personal_facts.insert(1, "work authorization or visa sponsorship status")
+
         payload: Dict[str, Any] = {
             "question": sanitize_dashes(clean_question),
-            "constraints": dict(constraints),
+            "constraints": llm_constraints,
             "job": _build_job_payload(posting),
             "candidate_context": context,
-            "unknown_personal_facts": [
-                "salary or compensation expectations",
-                "work authorization or visa sponsorship status",
-                "earliest start date or notice period",
-                "relocation or travel preferences",
-                "professional references",
-                "GPA (unless explicitly present in candidate_context)",
-                "security clearance (unless explicitly present in candidate_context)",
-            ],
+            "unknown_personal_facts": unknown_personal_facts,
         }
 
         raw_output = ai_engine.draft_application_answer(payload)
@@ -580,7 +802,7 @@ class OutreachV3Service:
             fid for fid in _dedupe_str_ids(raw_output.get("citations")) if fid in valid_fact_ids
         ]
 
-        if matched_work_auth and local_work_auth and not needs_user_input and answer_text:
+        if is_hybrid_work_auth and not needs_user_input and answer_text:
             work_auth_sentence = (
                 local_work_auth
                 if local_work_auth.endswith((".", "!", "?"))

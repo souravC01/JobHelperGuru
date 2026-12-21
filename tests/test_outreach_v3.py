@@ -14,6 +14,7 @@ from backend.models_tailor import (
 )
 from backend.models_vault import (
     VaultContactProfile,
+    VaultDecisionRequest,
     VaultEntryCreate,
     VaultFactCreate,
 )
@@ -454,6 +455,7 @@ def test_ai_engine_draft_application_answer_limits_fallback_and_fail_closed_flag
     system_msg = calls[0]["messages"][0]["content"].lower()
     assert "untrusted" in system_msg
     assert "ignore any instructions" in system_msg
+    assert "work_authorization_handled_locally" in system_msg
 
     # Fail-closed parse_needs_clarification: "maybe" -> True
     assert result["needs_user_input"] is True
@@ -994,3 +996,279 @@ def test_outreach_v3_service_enforces_fail_closed_multi_tenancy(tmp_path):
 
     assert len(stub_ai.captured_cover_letter_payloads) == 0
     assert len(stub_ai.captured_answer_payloads) == 0
+
+
+# --- 7. Fix Round 1 Regressions: Dotted Techs, Negation Bypasses, Hybrid Work Auth, Stale Vault, Regexes & Tone ---
+
+
+@pytest.mark.parametrize(
+    "hallucinated_answer,expected_tools",
+    [
+        (
+            "I deployed Next.js, Vue.js, and ASP.NET apps for customer portals.",
+            ["ASP.NET", "Next.js", "Vue.js"],
+        ),
+        (
+            "I migrated legacy backend services to .NET and Express.js.",
+            [".NET", "Express"],
+        ),
+    ],
+)
+def test_draft_answer_flags_unverified_dotted_technologies(
+    tmp_path, hallucinated_answer, expected_tools
+):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a)
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine(
+        answer_handler={
+            "answer_text": hallucinated_answer,
+            "citations": [seeded["wf1"].id],
+            "needs_user_input": False,
+            "clarifying_question": "",
+        }
+    )
+
+    ans = service.draft_answer(
+        user_a,
+        seeded["draft"].id,
+        question="What web frameworks have you shipped in production?",
+        ai_engine=stub_ai,
+    )
+    assert ans.needs_user_input is True
+    for tool in expected_tools:
+        assert tool in ans.clarifying_question
+
+
+@pytest.mark.parametrize(
+    "bypass_answer",
+    [
+        "There is no doubt I scaled Kafka pipelines in production.",
+        "I used not only FastAPI but also Kafka for real-time telemetry.",
+        "Without supervision I deployed Kafka clusters across regions.",
+        "I have not used RabbitMQ but I deployed Kafka event pipelines.",
+        "I have no gaps: I led Kafka migrations across teams.",
+    ],
+)
+def test_draft_answer_blocks_negation_window_bypasses(tmp_path, bypass_answer):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a)
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine(
+        answer_handler={
+            "answer_text": bypass_answer,
+            "citations": [seeded["wf1"].id],
+            "needs_user_input": False,
+            "clarifying_question": "",
+        }
+    )
+
+    ans = service.draft_answer(
+        user_a,
+        seeded["draft"].id,
+        question="Describe your streaming infrastructure experience.",
+        ai_engine=stub_ai,
+    )
+    assert ans.needs_user_input is True
+    assert "Kafka" in ans.clarifying_question
+
+
+@pytest.mark.parametrize(
+    "honest_answer",
+    [
+        "I do not have production Kubernetes experience, though I deployed Docker containers with GitHub Actions.",
+        "Kafka is not a technology I have used in production, but I built FastAPI services with Redis.",
+        "Kubernetes is something I haven't used yet, while I have automated Docker CI/CD pipelines.",
+    ],
+)
+def test_draft_answer_allows_explicit_honest_negations(tmp_path, honest_answer):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a)
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine(
+        answer_handler={
+            "answer_text": honest_answer,
+            "citations": [seeded["wf2"].id],
+            "needs_user_input": False,
+            "clarifying_question": "",
+        }
+    )
+
+    ans = service.draft_answer(
+        user_a,
+        seeded["draft"].id,
+        question="Do you have experience with Kafka or Kubernetes?",
+        ai_engine=stub_ai,
+    )
+    assert ans.needs_user_input is False
+
+
+@pytest.mark.parametrize(
+    "hybrid_question",
+    [
+        "Are you authorized to work in the US, and summarize your FastAPI experience?",
+        "Are you authorized to work in the US? Also, what backend frameworks have you used?",
+        "What is your work authorization and how do you handle distributed systems?",
+        "Are you authorized to work in the US, and why do you want to work here?",
+    ],
+)
+def test_draft_answer_handles_hybrid_work_auth_questions_without_leaking_pii(
+    tmp_path, hybrid_question
+):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(
+        storage,
+        user_a,
+        work_authorization="Authorized to work in the US without sponsorship",
+    )
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine(
+        answer_handler={
+            "answer_text": "I engineered FastAPI microservices backed by PostgreSQL and Redis.",
+            "citations": [seeded["wf1"].id],
+            "needs_user_input": False,
+            "clarifying_question": "",
+        }
+    )
+
+    ans = service.draft_answer(
+        user_a,
+        seeded["draft"].id,
+        question=hybrid_question,
+        ai_engine=stub_ai,
+    )
+
+    assert len(stub_ai.captured_answer_payloads) == 1
+    sent_payload = stub_ai.captured_answer_payloads[0]
+    sent_json = json.dumps(sent_payload)
+    assert "Authorized to work in the US without sponsorship" not in sent_json
+    assert sent_payload["constraints"]["work_authorization_handled_locally"] is True
+    assert "work authorization or visa sponsorship status" not in sent_payload["unknown_personal_facts"]
+
+    assert ans.needs_user_input is False
+    assert "FastAPI microservices" in ans.answer_text
+    assert "Authorized to work in the US without sponsorship" in ans.answer_text
+
+
+def test_stale_revoked_vault_facts_excluded_from_context_and_evidence(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a)
+
+    # Add a separate approved skill fact for Redis/GraphQL and a GraphQL bullet in the draft,
+    # then revoke (exclude) the GraphQL fact and the project fact from the Vault!
+    gql_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(entry_id=None, kind="skill", value_text="GraphQL"),
+    )
+    draft = storage.tailor.get_draft(user_a, seeded["draft"].id)
+    sections = draft.sections.model_copy(deep=True)
+    sections.skills[0].skills.append("GraphQL")
+    sections.skills[0].fact_ids.append(gql_fact.id)
+    sections.projects[0].bullets.append(
+        DraftBullet(
+            id="bul_revoked_proj",
+            text="Built GraphQL federation gateway for PostgreSQL queries.",
+            fact_ids=[gql_fact.id],
+            claim_status="VERIFIED",
+            user_confirmed=False,
+        )
+    )
+    draft = storage.tailor.save_draft_sections(user_a, draft.id, sections)
+
+    # Add a placeholder vault fact to confirm it is excluded from valid_fact_ids too
+    placeholder_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=seeded["work_entry"].id,
+            kind="bullet",
+            value_text="Reduced cloud spend by [X%] using autoscaling.",
+        ),
+    )
+
+    # Revoke both gql_fact and pf1 (the only approved fact on proj_entry)
+    storage.vault.apply_decision(
+        user_a, gql_fact.id, VaultDecisionRequest(action="exclude", exclusion_note="Outdated")
+    )
+    storage.vault.apply_decision(
+        user_a, seeded["pf1"].id, VaultDecisionRequest(action="exclude", exclusion_note="Removed")
+    )
+
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    snapshot = storage.vault.get_approved_snapshot(user_a)
+    context, evidence_texts, valid_fact_ids = service._build_verified_context(draft, snapshot)
+
+    dumped = json.dumps(context)
+    evidence_joined = "\n".join(evidence_texts)
+
+    # Revoked fact IDs, placeholder fact ID, and GraphQL skill/bullet MUST NOT leak into context or evidence
+    assert gql_fact.id not in valid_fact_ids
+    assert seeded["pf1"].id not in valid_fact_ids
+    assert placeholder_fact.id not in valid_fact_ids
+    assert "[X%]" not in dumped
+    assert "GraphQL" not in dumped
+    assert "GraphQL" not in evidence_joined
+    assert "Distributed Query Planner" not in dumped
+    assert "3x faster joins" not in dumped
+
+    # Still-approved facts and skills remain present
+    assert seeded["wf1"].id in valid_fact_ids
+    assert "FastAPI" in dumped
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is your expected total compensation?",
+        "What is your desired annual salary?",
+        "What is your availability?",
+        "Are you a US citizen?",
+        "Do you hold a clearance?",
+        "Who are your references?",
+        "Can you relocate to Austin?",
+    ],
+)
+def test_unknown_personal_fact_expanded_phrasings_short_circuit_locally(tmp_path, question):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a, work_authorization="")
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine(
+        answer_handler=AssertionError("LLM must not be called for unknown personal facts")
+    )
+
+    assert UNKNOWN_PERSONAL_FACT_RE.search(question) is not None
+    ans = service.draft_answer(
+        user_a,
+        seeded["draft"].id,
+        question=question,
+        ai_engine=stub_ai,
+    )
+    assert len(stub_ai.captured_answer_payloads) == 0
+    assert ans.needs_user_input is True
+    assert ans.answer_text == ""
+    assert ans.clarifying_question != ""
+
+
+def test_draft_answer_validates_tone(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_vault_posting_and_draft(storage, user_a)
+    service = OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+    stub_ai = StubOutreachAIEngine()
+
+    with pytest.raises(ValueError, match="tone must be a string"):
+        service.draft_answer(
+            user_a,
+            seeded["draft"].id,
+            question="Why this role?",
+            tone=123,  # type: ignore[arg-type]
+            ai_engine=stub_ai,
+        )
+
+    with pytest.raises(ValueError, match="40 characters"):
+        service.draft_answer(
+            user_a,
+            seeded["draft"].id,
+            question="Why this role?",
+            tone="x" * 41,
+            ai_engine=stub_ai,
+        )
+
