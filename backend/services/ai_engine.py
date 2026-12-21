@@ -74,6 +74,15 @@ def extract_raw_content_from_response(resp: Any) -> str:
     return str(val).strip()
 
 
+def parse_needs_clarification(raw: Any) -> bool:
+    """Fail-closed parser for LLM needs_clarification flags."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"", "false", "0", "no"}
+    return bool(raw)
+
+
 def sanitize_dashes(text: str) -> str:
     """Replaces any unicode em-dash or en-dash with standard hyphen (-)."""
     if not text:
@@ -974,10 +983,7 @@ Return strict JSON:
                     raise ValueError("Vault assistant response must be a JSON object.")
                 reply = sanitize_dashes(str(data.get("reply") or "")).strip()
                 raw_clarify = data.get("needs_clarification", False)
-                if isinstance(raw_clarify, bool):
-                    needs_clarification = raw_clarify
-                else:
-                    needs_clarification = str(raw_clarify).strip().lower() == "true"
+                needs_clarification = parse_needs_clarification(raw_clarify)
                 mutations = data.get("mutations", [])
                 if mutations is None:
                     mutations = []

@@ -756,3 +756,70 @@ def test_postgres_mutations_lock_user_row_for_update(monkeypatch):
         repo.merge_entries("user-1", "e1", "e2")
     assert executed[0] == (lock_sql, ("user-1",))
 
+    # apply_decision
+    executed.clear()
+    assert repo.apply_decision("user-1", "fact-1", VaultDecisionRequest(action="approve")) is None
+    assert executed[0] == (lock_sql, ("user-1",))
+
+
+def test_merge_entries_preserves_edited_conflicted_dedup_key_and_alternatives(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    try:
+        repo = storage.vault
+        src1 = repo.create_source(user_a, "Resume 1")
+        src2 = repo.create_source(user_a, "Resume 2")
+
+        target = repo.create_entry(
+            user_a, VaultEntryCreate(kind="work", title="SWE", organization="Acme Corp")
+        )
+        source = repo.create_entry(
+            user_a, VaultEntryCreate(kind="internship", title="Intern", organization="Acme")
+        )
+
+        # Import initial claim on source, edit it, then trigger a conflict on the edited key.
+        src_fact = repo.merge_imported_claim(
+            user_a,
+            entry_id=source.id,
+            kind="bullet",
+            value_text="Reduced latency by 20%",
+            vault_source_id=src1.id,
+            quote_text="Reduced latency by 20%",
+        )
+        edited = repo.update_manual_fact(
+            user_a,
+            src_fact.id,
+            VaultFactUpdate(value_text="Cut API latency by 25%", quote_text="User edited"),
+        )
+        assert edited is not None
+        expected_source_key = compute_dedup_key("bullet", source.id, "Cut API latency by 25%")
+        assert edited.dedup_key == expected_source_key
+
+        conflicted = repo.merge_imported_claim(
+            user_a,
+            entry_id=source.id,
+            kind="bullet",
+            value_text="Cut API latency by 40%",
+            vault_source_id=src2.id,
+            quote_text="Cut API latency by 40%",
+        )
+        assert conflicted.status == "conflicted"
+        assert conflicted.chosen_alternative_id is None
+        assert conflicted.dedup_key == expected_source_key
+
+        merged = repo.merge_entries(user_a, source.id, target.id)
+        assert merged.id == target.id
+
+        moved = repo.get_fact(user_a, src_fact.id)
+        assert moved is not None
+        assert moved.entry_id == target.id
+        expected_target_key = compute_dedup_key("bullet", target.id, "Cut API latency by 25%")
+        assert moved.dedup_key == expected_target_key
+        assert moved.status == "conflicted"
+        assert moved.chosen_alternative_id is None
+        alt_values = {alt.value_text for alt in moved.alternatives}
+        assert "Cut API latency by 25%" in alt_values
+        assert "Cut API latency by 40%" in alt_values
+        assert moved.dedup_key != compute_dedup_key("bullet", target.id, "Reduced latency by 20%")
+    finally:
+        storage.close()
+

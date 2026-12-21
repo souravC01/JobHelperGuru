@@ -44,10 +44,14 @@ class StorageService:
         self.engine = DatabaseEngine(
             db_path=db_path, force_sqlite=force_sqlite, database_url=database_url
         )
-        if self.engine.is_postgres:
-            run_migrations(database_url=self.engine.database_url)
-        else:
-            run_migrations(db_path=self.engine.db_path)
+        try:
+            if self.engine.is_postgres:
+                run_migrations(database_url=self.engine.database_url)
+            else:
+                run_migrations(db_path=self.engine.db_path)
+        except Exception:
+            self.engine.close()
+            raise
 
         self.users = UsersRepository(self.engine)
         self.settings_repo = SettingsRepository(self.engine)

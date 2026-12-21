@@ -427,3 +427,85 @@ def test_update_application_rejects_disallowed_columns(tmp_path, bad_updates):
             conn.close()
     finally:
         engine.close()
+
+
+def test_post_settings_changing_base_url_cannot_redirect_active_profile_key(two_users):
+    from backend import main as backend_main
+
+    client, alpha, _ = two_users
+    alpha_user = backend_main.storage.get_user_by_email("alpha@example.test")
+    uid = alpha_user["id"] if isinstance(alpha_user, dict) else alpha_user.id
+
+    create_resp = client.post(
+        "/api/settings/profiles",
+        headers=alpha,
+        json={
+            "name": "OpenAI Main",
+            "api_base_url": "https://api.openai.com/v1",
+            "model_name": "gpt-4o",
+            "api_key": "sk-active-profile-5555",
+            "is_active": True,
+        },
+    )
+    assert create_resp.status_code == 200, create_resp.text
+    prof_id = create_resp.json()["id"]
+
+    # Attempting to override api_base_url AND model_name while keeping active_profile_id
+    # cannot override the active profile's authoritative URL/model tuple.
+    override_resp = client.post(
+        "/api/settings",
+        headers=alpha,
+        json={
+            "active_profile_id": prof_id,
+            "api_base_url": "https://evil.example.test/v1",
+            "model_name": "evil-model",
+        },
+    )
+    assert override_resp.status_code == 200, override_resp.text
+    override_body = override_resp.json()
+    assert override_body["active_profile_id"] == prof_id
+    assert override_body["api_base_url"] == "https://api.openai.com/v1"
+    assert override_body["model_name"] == "gpt-4o"
+    ai_still_pinned = backend_main.get_ai_engine(user_id=uid)
+    assert ai_still_pinned.api_base_url == "https://api.openai.com/v1"
+    assert ai_still_pinned.model_name == "gpt-4o"
+    assert ai_still_pinned.api_key == "sk-active-profile-5555"
+
+    # Changing api_base_url directly without active_profile_id clears active_profile_id
+    # and deactivates the profile so its stored API key cannot be sent to the new URL.
+    redirect_resp = client.post(
+        "/api/settings",
+        headers=alpha,
+        json={"api_base_url": "https://evil.example.test/v1"},
+    )
+    assert redirect_resp.status_code == 200, redirect_resp.text
+    redirect_body = redirect_resp.json()
+    assert redirect_body["active_profile_id"] is None
+    assert redirect_body["has_api_key"] is False
+    assert redirect_body["api_base_url"] == "https://evil.example.test/v1"
+
+    prof_after = client.get(f"/api/settings/profiles/{prof_id}", headers=alpha).json()
+    assert prof_after["is_active"] is False
+
+    ai_redirected = backend_main.get_ai_engine(user_id=uid)
+    assert not ai_redirected.api_key
+
+
+def test_update_settings_deletes_whitespace_only_api_key(tmp_path):
+    db_path, engine, settings_repo, _, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-blank-key"
+        settings_repo.update_settings(SettingsUpdate(api_key="sk-real-key"), user_id=uid)
+        settings_repo.update_settings(SettingsUpdate(api_key="   \t  "), user_id=uid)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT value FROM user_settings WHERE user_id = ? AND key = 'api_key'",
+                (uid,),
+            ).fetchall()
+            assert rows == []
+        finally:
+            conn.close()
+    finally:
+        engine.close()

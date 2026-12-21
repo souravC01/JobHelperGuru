@@ -17,7 +17,7 @@ def repair_database(
     1. Applications with NULL or empty status -> 'Wishlist'
     2. Applications with NULL required_skills or ats_keywords -> '[]'
     3. User settings with invalid default_follow_up_days -> 7
-    4. Orphaned active attachments not referenced by any resume -> cleaned up
+    4. Orphaned active attachments not referenced by any resume or vault source -> cleaned up
     """
     report = {
         "corrupt_applications": 0,
@@ -107,16 +107,30 @@ def repair_database(
 
     # 3. Inspect orphaned attachments
     with storage._get_cursor() as cursor:
-        cursor.execute(
-            storage._format_sql(
-                """
+        if storage.is_postgres:
+            cursor.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = 'vault_sources' LIMIT 1"
+            )
+        else:
+            cursor.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'vault_sources' LIMIT 1"
+            )
+        has_vault_sources = cursor.fetchone() is not None
+
+        orphan_sql = """
                 SELECT id, user_id, object_key
                 FROM attachments
                 WHERE deletion_state = 'active'
                   AND id NOT IN (SELECT attachment_id FROM resumes WHERE attachment_id IS NOT NULL)
-                """
+        """
+        if has_vault_sources:
+            orphan_sql += (
+                "          AND id NOT IN "
+                "(SELECT attachment_id FROM vault_sources WHERE attachment_id IS NOT NULL)\n"
             )
-        )
+        cursor.execute(storage._format_sql(orphan_sql))
         orphans = cursor.fetchall()
         report["orphaned_attachments"] = len(orphans)
 

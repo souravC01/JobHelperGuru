@@ -18,6 +18,7 @@ from backend.services.document_parser import (
     MAX_EXTRACTED_CHARS,
     MAX_PDF_PAGES,
     extract_structured_blocks,
+    normalize_safe_http_url,
 )
 from backend.services.vault_ingest import (
     MAX_BATCH_BLOCKS,
@@ -895,3 +896,30 @@ def test_extract_structured_blocks_dedupes_mc_alternate_content_and_reads_nested
     assert any("Nested SDT Table Value" == t for t in texts)
     all_urls = [link.url for b in blocks for link in b.links]
     assert "https://docs.alice.dev/nested" in all_urls
+
+
+def test_normalize_safe_http_url_rejects_whitespace_control_and_empty_host():
+    assert normalize_safe_http_url("https://example.com/path?a=1") == "https://example.com/path?a=1"
+    assert normalize_safe_http_url("  http://example.org/demo  ") == "http://example.org/demo"
+    for bad_url in (
+        "https://:80",
+        "https://user@",
+        "https://example.com/a b",
+        "https://example.com/\r\nX-Test: 1",
+        "https://example.com/foo\x00bar",
+        "javascript:alert(1)",
+        "",
+    ):
+        assert normalize_safe_http_url(bad_url) is None
+
+
+def test_strip_contact_blocks_redacts_opposite_scheme_portfolio_url():
+    blocks = [
+        BlockRef(index=0, text="Alice Smith"),
+        BlockRef(index=1, text="https://alice.dev | http://www.alice.dev/ | Portfolio mirror"),
+        BlockRef(index=2, text="Experience", is_heading=True),
+    ]
+    stripped = strip_contact_blocks(blocks)
+    joined = "\n".join(b.text for b in stripped)
+    assert "http://" not in joined
+    assert "alice.dev" not in joined

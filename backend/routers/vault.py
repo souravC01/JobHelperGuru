@@ -94,7 +94,7 @@ def _require_configured_ai_engine(user_id: str) -> Any:
     ai = _get_ai_engine(user_id)
     api_key = (getattr(ai, "api_key", "") or "").strip()
     model_name = (getattr(ai, "model_name", "") or "").strip()
-    if not api_key or model_name in {"offline-heuristic", "offline"}:
+    if not api_key or model_name.lower() in {"offline-heuristic", "offline"}:
         raise HTTPException(
             status_code=409,
             detail={

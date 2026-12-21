@@ -135,3 +135,51 @@ def test_repair_database_fixes_null_status_and_orphans(two_users):
         att_row = cursor.fetchone()
         del_state = att_row["deletion_state"] if isinstance(att_row, dict) else att_row[0]
         assert del_state in ("deleted", "orphaned_cleaned")
+
+
+def test_repair_database_preserves_vault_source_attachments(two_users):
+    client, alpha, _ = two_users
+    storage = main.storage
+    alpha_user = storage.get_user_by_email("alpha@example.test")
+    user_id = alpha_user["id"] if isinstance(alpha_user, dict) else alpha_user.id
+
+    vault_att = storage.create_attachment(
+        user_id=user_id,
+        storage_backend="local",
+        object_key=f"resumes/{user_id}/vault-source.pdf",
+        original_filename="vault-source.pdf",
+        content_type="application/pdf",
+        size_bytes=512,
+    )
+    storage.vault.create_source(
+        user_id=user_id,
+        name="Vault Source Resume",
+        attachment_id=vault_att.id,
+    )
+    orphan_att = storage.create_attachment(
+        user_id=user_id,
+        storage_backend="local",
+        object_key=f"resumes/{user_id}/truly-orphan.pdf",
+        original_filename="truly-orphan.pdf",
+        content_type="application/pdf",
+        size_bytes=256,
+    )
+
+    dry_report = repair_database(storage=storage, object_storage=main.object_storage, dry_run=True)
+    assert dry_report["orphaned_attachments"] == 1
+    assert dry_report["applied"] is False
+
+    apply_report = repair_database(storage=storage, object_storage=main.object_storage, dry_run=False)
+    assert apply_report["orphaned_attachments"] == 1
+    assert apply_report["applied"] is True
+
+    with storage._get_cursor() as cursor:
+        cursor.execute(storage._format_sql("SELECT deletion_state FROM attachments WHERE id = ?"), (vault_att.id,))
+        v_row = cursor.fetchone()
+        v_state = v_row["deletion_state"] if isinstance(v_row, dict) else v_row[0]
+        assert v_state == "active"
+
+        cursor.execute(storage._format_sql("SELECT deletion_state FROM attachments WHERE id = ?"), (orphan_att.id,))
+        o_row = cursor.fetchone()
+        o_state = o_row["deletion_state"] if isinstance(o_row, dict) else o_row[0]
+        assert o_state == "orphaned_cleaned"

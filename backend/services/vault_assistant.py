@@ -18,13 +18,18 @@ from backend.repositories.vault import (
     VaultRepository,
     normalize_text,
 )
-from backend.services.ai_engine import AIEngine, sanitize_dashes
+from backend.services.ai_engine import AIEngine, parse_needs_clarification, sanitize_dashes
 from backend.services.document_parser import normalize_safe_http_url
 
 
 _SHORT_SKILL_QUOTES = frozenset({"go", "c#", "c++"})
 _NUMERIC_RE = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?:%)?")
 _TOKEN_RE = re.compile(r"[a-z0-9+#]+")
+_RAW_SCHEME_RE = re.compile(r"(?:https?://|\b(?:javascript|data|file):)", re.IGNORECASE)
+
+
+def _contains_forbidden_url(text: str) -> bool:
+    return bool(_RAW_SCHEME_RE.search(text or ""))
 
 
 class AssistantMessage(BaseModel):
@@ -211,8 +216,20 @@ class VaultAssistantService:
                 if organization and not _tokens_grounded(organization, user_tokens):
                     return None
                 location = _optional_str(mutation.get("location"), "location")
+                if location and not _tokens_grounded(location, user_tokens):
+                    return None
                 start_date = _optional_str(mutation.get("start_date"), "start_date")
+                if start_date and (
+                    not _tokens_grounded(start_date, user_tokens)
+                    or not _numbers_grounded(start_date, user_numbers)
+                ):
+                    return None
                 end_date = _optional_str(mutation.get("end_date"), "end_date")
+                if end_date and (
+                    not _tokens_grounded(end_date, user_tokens)
+                    or not _numbers_grounded(end_date, user_numbers)
+                ):
+                    return None
                 raw_is_current = mutation.get("is_current", False)
                 if raw_is_current is None:
                     is_current = False
@@ -254,6 +271,8 @@ class VaultAssistantService:
                 if kind not in VALID_FACT_KINDS:
                     return None
                 value_text = _require_non_empty_str(mutation.get("value_text"), "value_text")
+                if _contains_forbidden_url(value_text):
+                    return None
                 if not _numbers_grounded(value_text, user_numbers):
                     return None
                 raw_entry_id = mutation.get("entry_id")
@@ -261,7 +280,9 @@ class VaultAssistantService:
                 if raw_entry_id is None:
                     entry_id = None
                 elif isinstance(raw_entry_id, str):
-                    entry_id = raw_entry_id.strip() or None
+                    entry_id = raw_entry_id.strip()
+                    if not entry_id:
+                        return None
                 else:
                     return None
                 created_fact = self.vault_repo.create_manual_fact(
@@ -282,6 +303,8 @@ class VaultAssistantService:
             if action == "replace_fact":
                 fact_id = _require_non_empty_str(mutation.get("fact_id"), "fact_id")
                 value_text = _require_non_empty_str(mutation.get("value_text"), "value_text")
+                if _contains_forbidden_url(value_text):
+                    return None
                 existing_fact = self.vault_repo.get_fact(user_id, fact_id)
                 if existing_fact is None:
                     return None
@@ -319,7 +342,12 @@ class VaultAssistantService:
                         cleaned = _optional_str(mutation[field_name], field_name)
                         if not cleaned:
                             continue
-                        if field_name == "organization" and not _tokens_grounded(cleaned, user_tokens):
+                        if field_name in ("organization", "location") and not _tokens_grounded(cleaned, user_tokens):
+                            return None
+                        if field_name in ("start_date", "end_date") and (
+                            not _tokens_grounded(cleaned, user_tokens)
+                            or not _numbers_grounded(cleaned, user_numbers)
+                        ):
                             return None
                         if field_name == "project_url":
                             if existing_entry.kind != "project":
@@ -393,10 +421,7 @@ class VaultAssistantService:
 
         reply = sanitize_dashes(str(result.get("reply") or "")).strip()
         raw_clarify = result.get("needs_clarification", False)
-        if isinstance(raw_clarify, bool):
-            needs_clarification = raw_clarify
-        else:
-            needs_clarification = str(raw_clarify).strip().lower() == "true"
+        needs_clarification = parse_needs_clarification(raw_clarify)
 
         if needs_clarification:
             return VaultAssistantResponse(

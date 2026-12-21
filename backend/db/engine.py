@@ -110,11 +110,11 @@ class DatabaseEngine:
                     conn.close()
         else:
             conn = sqlite3.connect(self.db_path, timeout=30.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
-            if self.db_path != ":memory:":
-                conn.execute("PRAGMA journal_mode = WAL;")
             try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys = ON;")
+                if self.db_path != ":memory:":
+                    conn.execute("PRAGMA journal_mode = WAL;")
                 with conn:
                     cur = conn.cursor()
                     yield cur
@@ -130,22 +130,23 @@ class DatabaseEngine:
             return
 
         conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.isolation_level = None
-        conn.execute("PRAGMA foreign_keys = ON;")
-        if self.db_path != ":memory:":
-            conn.execute("PRAGMA journal_mode = WAL;")
-        cur = conn.cursor()
         try:
+            conn.row_factory = sqlite3.Row
+            conn.isolation_level = None
+            conn.execute("PRAGMA foreign_keys = ON;")
+            if self.db_path != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL;")
+            cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
-            yield cur
-            cur.execute("COMMIT")
-        except Exception:
             try:
-                cur.execute("ROLLBACK")
+                yield cur
+                cur.execute("COMMIT")
             except Exception:
-                pass
-            raise
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
         finally:
             conn.close()
 

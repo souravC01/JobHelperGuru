@@ -237,7 +237,7 @@ def _strip_header_profile_fields(text: str, profile: VaultContactProfile) -> tup
             if bare and len(bare) >= 4:
                 bare_no_www = re.sub(r"^www\.", "", bare, flags=re.IGNORECASE)
                 _sub_pattern(
-                    r"(?<![A-Za-z0-9.-])(?:www\.)?"
+                    r"(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?"
                     + re.escape(bare_no_www)
                     + r"/?(?![A-Za-z0-9.-])"
                 )

@@ -706,3 +706,210 @@ def test_vault_assistant_request_validation_caps():
 
     with pytest.raises(ValidationError):
         AssistantMessage(role="user", content="x" * 4001)
+
+
+def test_assistant_grounds_dates_and_location_and_rejects_raw_urls_and_blank_entry_id(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="SWE", organization="Acme"),
+        )
+        fact = repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(entry_id=entry.id, kind="bullet", value_text="Built API service"),
+        )
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class FabricatingAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Tried updates.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        # Fabricated start_date on add_entry
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "DashApp",
+                            "start_date": "2021",
+                            "user_quote": "add project DashApp",
+                        },
+                        # Fabricated location on add_entry
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "DashApp",
+                            "location": "London, UK",
+                            "user_quote": "add project DashApp",
+                        },
+                        # Fabricated location on rename_entry
+                        {
+                            "action": "rename_entry",
+                            "entry_id": entry.id,
+                            "location": "Tokyo, Japan",
+                            "user_quote": "add project DashApp",
+                        },
+                        # Fabricated end_date on rename_entry
+                        {
+                            "action": "rename_entry",
+                            "entry_id": entry.id,
+                            "end_date": "2029",
+                            "user_quote": "add project DashApp",
+                        },
+                        # Raw URL schemes in add_fact and replace_fact
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "bullet",
+                            "value_text": "Visit https://evil.example/x",
+                            "user_quote": "add project DashApp",
+                        },
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "bullet",
+                            "value_text": "Run javascript:alert(1)",
+                            "user_quote": "add project DashApp",
+                        },
+                        {
+                            "action": "replace_fact",
+                            "fact_id": fact.id,
+                            "value_text": "Open data:text/html,hi",
+                            "user_quote": "add project DashApp",
+                        },
+                        {
+                            "action": "replace_fact",
+                            "fact_id": fact.id,
+                            "value_text": "Read file:///etc/passwd",
+                            "user_quote": "add project DashApp",
+                        },
+                        # Empty-string entry_id in add_fact must NOT turn into standalone None
+                        {
+                            "action": "add_fact",
+                            "entry_id": "",
+                            "kind": "skill",
+                            "value_text": "GraphQL",
+                            "user_quote": "add project DashApp",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        bad_resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="Please add project DashApp."),
+            FabricatingAI(),
+        )
+        assert bad_resp.applied_changes == []
+        assert bad_resp.rejected_count == 9
+        assert bad_resp.vault_hash == initial_hash
+
+        # User-stated dates/location, standalone entry_id=None, and non-URL "metadata:" succeed
+        class ValidGroundedAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Applied grounded updates.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "DashApp",
+                            "location": "Seattle, WA",
+                            "start_date": "2023",
+                            "end_date": "2024",
+                            "user_quote": "add project DashApp in Seattle, WA from 2023 to 2024",
+                        },
+                        {
+                            "action": "add_fact",
+                            "entry_id": None,
+                            "kind": "bullet",
+                            "value_text": "Updated metadata: v2",
+                            "user_quote": "Updated metadata: v2",
+                        },
+                    ],
+                }
+
+        ok_resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(
+                message="Please add project DashApp in Seattle, WA from 2023 to 2024. Updated metadata: v2."
+            ),
+            ValidGroundedAI(),
+        )
+        assert ok_resp.rejected_count == 0
+        assert [c.action for c in ok_resp.applied_changes] == ["add_entry", "add_fact"]
+        added = next(e for e in repo.list_entries(user_id) if e.title == "DashApp")
+        assert added.location == "Seattle, WA"
+        assert added.start_date == "2023"
+        assert added.end_date == "2024"
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("raw_flag", [1, "yes", "true", "maybe"])
+def test_assistant_needs_clarification_fails_closed_for_truthy_non_bools(tmp_path, raw_flag):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class TruthyClarifyAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Could you clarify which entry?",
+                    "needs_clarification": raw_flag,
+                    "mutations": [
+                        {
+                            "action": "add_fact",
+                            "entry_id": None,
+                            "kind": "skill",
+                            "value_text": "Go",
+                            "user_quote": "add Go",
+                        }
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="Please add Go."),
+            TruthyClarifyAI(),
+        )
+        assert resp.needs_clarification is True
+        assert resp.applied_changes == []
+        assert resp.vault_hash == initial_hash
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("raw_flag", [0, "", "  ", "false", "0", "no", "NO", False])
+def test_assistant_needs_clarification_accepts_falsy_values(tmp_path, raw_flag):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        class FalsyClarifyAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Added Go.",
+                    "needs_clarification": raw_flag,
+                    "mutations": [
+                        {
+                            "action": "add_fact",
+                            "entry_id": None,
+                            "kind": "skill",
+                            "value_text": "Go",
+                            "user_quote": "add Go",
+                        }
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="Please add Go."),
+            FalsyClarifyAI(),
+        )
+        assert resp.needs_clarification is False
+        assert len(resp.applied_changes) == 1
+    finally:
+        storage.close()

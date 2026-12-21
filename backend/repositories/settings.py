@@ -88,10 +88,15 @@ class SettingsRepository:
             else None
         )
 
+        api_base_url = settings_map.get("api_base_url", defaults.api_base_url)
+        model_name = settings_map.get("model_name", defaults.model_name)
+
         if user_id and active_profile_id:
             active_profile = self.get_provider_profile(active_profile_id, user_id)
             api_key = ""
             if active_profile:
+                api_base_url = active_profile.api_base_url
+                model_name = active_profile.model_name
                 has_api_key = active_profile.has_api_key
                 key_suffix = active_profile.key_suffix
             else:
@@ -106,9 +111,9 @@ class SettingsRepository:
             )
 
         return Settings(
-            api_base_url=settings_map.get("api_base_url", defaults.api_base_url),
+            api_base_url=api_base_url,
             api_key=api_key,
-            model_name=settings_map.get("model_name", defaults.model_name),
+            model_name=model_name,
             default_follow_up_days=int(
                 settings_map.get("default_follow_up_days", defaults.default_follow_up_days)
             ),
@@ -126,12 +131,49 @@ class SettingsRepository:
     ) -> None:
         update_data = updates.model_dump(exclude_unset=True)
         with self.engine.cursor() as cursor:
+            if (
+                user_id is not None
+                and "api_base_url" in update_data
+                and update_data["api_base_url"] is not None
+                and "active_profile_id" not in update_data
+            ):
+                cursor.execute(
+                    self.engine.format_sql(
+                        "SELECT value FROM user_settings "
+                        "WHERE user_id = ? AND key = 'active_profile_id' LIMIT 1"
+                    ),
+                    (user_id,),
+                )
+                active_id_row = cursor.fetchone()
+                raw_active_id = row_get(active_id_row, "value") if active_id_row else None
+                active_id = (
+                    raw_active_id.strip()
+                    if raw_active_id and raw_active_id.strip() not in ("", "None", "null")
+                    else None
+                )
+                if active_id:
+                    cursor.execute(
+                        self.engine.format_sql(
+                            "SELECT api_base_url FROM provider_profiles "
+                            "WHERE id = ? AND user_id = ? LIMIT 1"
+                        ),
+                        (active_id, user_id),
+                    )
+                    prof_row = cursor.fetchone()
+                    active_url = row_get(prof_row, "api_base_url") if prof_row else None
+                    if not prof_row or (
+                        _normalize_base_url(update_data["api_base_url"])
+                        != _normalize_base_url(active_url)
+                    ):
+                        self._delete_setting_key(cursor, "active_profile_id", user_id)
+                        self._deactivate_user_profiles(cursor, user_id)
+
             for key, val in update_data.items():
                 if key in COMPUTED_SETTING_KEYS:
                     continue
 
                 if key in SECRET_SETTING_KEYS:
-                    if val is None or val == "":
+                    if val is None or not str(val).strip():
                         self._delete_setting_key(cursor, key, user_id)
                         continue
                     stored_val = encrypt_value(str(val))

@@ -918,24 +918,25 @@ class VaultRepository:
             target_by_key: Dict[str, VaultFact] = {f.dedup_key: f for f in target_facts}
 
             for src_fact in source_facts:
-                rep_alt = next(
-                    (
-                        alt
-                        for alt in src_fact.alternatives
-                        if alt.id == src_fact.chosen_alternative_id
-                    ),
-                    src_fact.alternatives[0] if src_fact.alternatives else None,
-                )
-                if rep_alt is not None:
-                    new_key = compute_dedup_key(src_fact.kind, target_entry_id, rep_alt.value_text)
-                else:
-                    old_prefix = f"{src_fact.kind}:{source_entry_id}:"
-                    suffix = (
-                        src_fact.dedup_key[len(old_prefix):]
-                        if src_fact.dedup_key.startswith(old_prefix)
-                        else src_fact.dedup_key
-                    )
+                old_prefix = f"{src_fact.kind}:{source_entry_id}:"
+                if src_fact.dedup_key.startswith(old_prefix):
+                    suffix = src_fact.dedup_key[len(old_prefix):]
                     new_key = f"{src_fact.kind}:{target_entry_id}:{suffix}"
+                else:
+                    rep_alt = next(
+                        (
+                            alt
+                            for alt in src_fact.alternatives
+                            if alt.id == src_fact.chosen_alternative_id
+                        ),
+                        src_fact.alternatives[0] if src_fact.alternatives else None,
+                    )
+                    if rep_alt is not None:
+                        new_key = compute_dedup_key(
+                            src_fact.kind, target_entry_id, rep_alt.value_text
+                        )
+                    else:
+                        new_key = f"{src_fact.kind}:{target_entry_id}:{src_fact.dedup_key}"
 
                 existing_target = target_by_key.get(new_key)
                 if existing_target is None:
@@ -1306,6 +1307,7 @@ class VaultRepository:
         uid = require_user_id(user_id)
         now = utc_now_iso()
         with self.engine.immediate_cursor() as cursor:
+            self._lock_user_for_update(cursor, uid)
             fact = self._load_fact_in_cursor(cursor, uid, fact_id)
             if fact is None:
                 return None

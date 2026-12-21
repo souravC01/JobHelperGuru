@@ -87,7 +87,7 @@ jobs:
           import os, sys
           bad_chars = ['\u2014', '\u2013']
           failed = False
-          scan_dirs = ['backend', 'frontend/src', 'tests']
+          scan_dirs = ['backend', 'frontend/src', 'tests', 'alembic']
           for d in scan_dirs:
               for root, _, files in os.walk(d):
                   for f in files:

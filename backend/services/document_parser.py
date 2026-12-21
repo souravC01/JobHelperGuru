@@ -61,13 +61,13 @@ def normalize_safe_http_url(raw_url: Optional[str]) -> Optional[str]:
     if not raw_url or not isinstance(raw_url, str):
         return None
     candidate = raw_url.strip()
-    if not candidate:
+    if not candidate or any(ch.isspace() or ord(ch) < 32 for ch in candidate):
         return None
     try:
         parsed = urlsplit(candidate)
     except Exception:
         return None
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         return None
     return candidate
 
