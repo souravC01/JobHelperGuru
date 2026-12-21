@@ -125,7 +125,7 @@ def test_upgrade_head_creates_all_tables_columns_indexes_and_fks(tmp_path):
     run_migrations(db_path=str(db_path), revision="head")
 
     tables, indexes, version = _sqlite_objects(db_path)
-    assert version == "0002_v3_fact_vault"
+    assert version == "0003_v3_tailoring"
     assert BASELINE_TABLES.issubset(tables)
     assert VAULT_TABLES.issubset(tables)
     assert BASELINE_INDEXES.issubset(indexes)
@@ -231,7 +231,7 @@ def test_downgrade_and_reupgrade_0002(tmp_path):
 
     run_migrations(db_path=str(db_path), revision="head")
     tables, indexes, version = _sqlite_objects(db_path)
-    assert version == "0002_v3_fact_vault"
+    assert version == "0003_v3_tailoring"
     assert VAULT_TABLES.issubset(tables)
     assert VAULT_INDEXES.issubset(indexes)
 
@@ -301,7 +301,7 @@ def test_idempotent_upgrade_on_legacy_sqlite_db_with_existing_rows(tmp_path):
     run_migrations(db_path=str(db_path), revision="head")
 
     tables, indexes, version = _sqlite_objects(db_path)
-    assert version == "0002_v3_fact_vault"
+    assert version == "0003_v3_tailoring"
     assert BASELINE_TABLES.issubset(tables)
     assert VAULT_TABLES.issubset(tables)
     assert BASELINE_INDEXES.issubset(indexes)

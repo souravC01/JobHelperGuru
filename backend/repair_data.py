@@ -7,6 +7,22 @@ from backend.storage import StorageService
 from backend.services.object_storage import ObjectStorageService
 
 
+def _table_exists(cursor: Any, is_postgres: bool, table_name: str) -> bool:
+    if is_postgres:
+        cursor.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = current_schema() AND table_name = %s LIMIT 1",
+            (table_name,),
+        )
+    else:
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        )
+    return cursor.fetchone() is not None
+
+
 def repair_database(
     storage: StorageService,
     object_storage: Optional[ObjectStorageService] = None,
@@ -17,7 +33,7 @@ def repair_database(
     1. Applications with NULL or empty status -> 'Wishlist'
     2. Applications with NULL required_skills or ats_keywords -> '[]'
     3. User settings with invalid default_follow_up_days -> 7
-    4. Orphaned active attachments not referenced by any resume or vault source -> cleaned up
+    4. Orphaned active attachments not referenced by any resume, vault source, or tailored export -> cleaned up
     """
     report = {
         "corrupt_applications": 0,
@@ -107,17 +123,8 @@ def repair_database(
 
     # 3. Inspect orphaned attachments
     with storage._get_cursor() as cursor:
-        if storage.is_postgres:
-            cursor.execute(
-                "SELECT 1 FROM information_schema.tables "
-                "WHERE table_schema = current_schema() AND table_name = 'vault_sources' LIMIT 1"
-            )
-        else:
-            cursor.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'vault_sources' LIMIT 1"
-            )
-        has_vault_sources = cursor.fetchone() is not None
+        has_vault_sources = _table_exists(cursor, storage.is_postgres, "vault_sources")
+        has_tailored_exports = _table_exists(cursor, storage.is_postgres, "tailored_exports")
 
         orphan_sql = """
                 SELECT id, user_id, object_key
@@ -129,6 +136,13 @@ def repair_database(
             orphan_sql += (
                 "          AND id NOT IN "
                 "(SELECT attachment_id FROM vault_sources WHERE attachment_id IS NOT NULL)\n"
+            )
+        if has_tailored_exports:
+            orphan_sql += (
+                "          AND id NOT IN "
+                "(SELECT docx_attachment_id FROM tailored_exports WHERE docx_attachment_id IS NOT NULL)\n"
+                "          AND id NOT IN "
+                "(SELECT pdf_attachment_id FROM tailored_exports WHERE pdf_attachment_id IS NOT NULL)\n"
             )
         cursor.execute(storage._format_sql(orphan_sql))
         orphans = cursor.fetchall()
