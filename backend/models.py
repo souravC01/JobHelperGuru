@@ -124,6 +124,7 @@ class SettingsUpdate(BaseModel):
     saved_keys: Optional[str] = None
     use_offline_mode: Optional[bool] = None
     active_profile_id: Optional[str] = None
+    profile_id: Optional[str] = None
 
 
 class ProviderProfileMetadata(BaseModel):

@@ -113,3 +113,174 @@ def test_startup_lifespan_fails_closed_in_production(monkeypatch):
     with pytest.raises(InsecureSecretError):
         with TestClient(app):
             pass
+
+
+def _register_and_save_profile(client, email, api_base_url="https://api.openai.com/v1", api_key="sk-secret-do-not-leak"):
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": email,
+            "name": "Test AI Security User",
+            "password": "TestPassword123!",
+        },
+    )
+    assert reg.status_code == 200, reg.text
+    token = reg.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    prof_res = client.post(
+        "/api/settings/profiles",
+        headers=headers,
+        json={
+            "name": "Primary OpenAI",
+            "api_base_url": api_base_url,
+            "model_name": "gpt-4o-mini",
+            "api_key": api_key,
+            "is_active": True,
+        },
+    )
+    assert prof_res.status_code == 200, prof_res.text
+    return headers, prof_res.json()["id"]
+
+
+def test_test_ai_never_sends_active_key_to_different_base_url(client, monkeypatch):
+    headers, _prof_id = _register_and_save_profile(client, "test-ai-no-leak-1@example.test")
+    calls = []
+
+    def fail_if_called(self):
+        calls.append((self.api_base_url, self.api_key, self.model_name))
+        raise AssertionError(f"Outbound AI client must not be initialized: {self.api_base_url}")
+
+    monkeypatch.setattr("backend.services.ai_engine.AIEngine._get_client", fail_if_called)
+
+    res = client.post(
+        "/api/settings/test-ai",
+        headers=headers,
+        json={
+            "api_base_url": "https://api.groq.com/openai/v1",
+            "model_name": "llama-3.3-70b-versatile",
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["success"] is False
+    assert "api key" in body["message"].lower()
+    assert calls == []
+
+
+def test_test_ai_rejects_saved_profile_key_when_base_url_changed(client, monkeypatch):
+    headers, prof_id = _register_and_save_profile(client, "test-ai-no-leak-2@example.test")
+    calls = []
+
+    def fail_if_called(self):
+        calls.append((self.api_base_url, self.api_key, self.model_name))
+        raise AssertionError(f"Outbound AI client must not be initialized: {self.api_base_url}")
+
+    monkeypatch.setattr("backend.services.ai_engine.AIEngine._get_client", fail_if_called)
+
+    res = client.post(
+        "/api/settings/test-ai",
+        headers=headers,
+        json={
+            "profile_id": prof_id,
+            "api_base_url": "https://api.groq.com/openai/v1",
+            "model_name": "llama-3.3-70b-versatile",
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["success"] is False
+    assert "api key" in body["message"].lower()
+    assert calls == []
+
+
+def test_test_ai_allows_saved_profile_key_when_base_url_matches(client, monkeypatch):
+    from unittest.mock import MagicMock
+
+    headers, prof_id = _register_and_save_profile(
+        client,
+        "test-ai-same-url@example.test",
+        api_base_url="https://api.openai.com/v1",
+        api_key="sk-secret-match-ok",
+    )
+    seen = {}
+    mock_msg = MagicMock(content="pong", reasoning_content=None, model_extra={})
+    mock_resp = MagicMock(choices=[MagicMock(message=mock_msg)])
+
+    class MockCompletions:
+        def create(self, **kwargs):
+            return mock_resp
+
+    class MockClient:
+        chat = type("Chat", (), {"completions": MockCompletions()})()
+
+    def capture_client(self):
+        seen["base_url"] = self.api_base_url
+        seen["api_key"] = self.api_key
+        return MockClient()
+
+    monkeypatch.setattr("backend.services.ai_engine.AIEngine._get_client", capture_client)
+
+    res = client.post(
+        "/api/settings/test-ai",
+        headers=headers,
+        json={
+            "profile_id": prof_id,
+            "api_base_url": " HTTPS://api.openai.com/v1/ ",
+            "model_name": "gpt-4o-mini",
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["success"] is True
+    assert seen["api_key"] == "sk-secret-match-ok"
+
+
+def test_get_client_ip_ignores_spoofed_leftmost_xff():
+    from starlette.requests import Request
+    from backend.services.rate_limiter import get_client_ip
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/health",
+        "headers": [(b"x-forwarded-for", b"1.2.3.4, 203.0.113.50")],
+        "client": ("10.0.0.1", 12345),
+    }
+    req = Request(scope)
+    assert get_client_ip(req, trust_proxy_headers=True) == "203.0.113.50"
+    assert get_client_ip(req, trust_proxy_headers=False) == "10.0.0.1"
+
+
+def test_rate_limiter_postgres_does_not_hold_python_lock():
+    from contextlib import contextmanager
+    from backend.services.rate_limiter import RateLimiter
+
+    lock_was_held_during_query = []
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            lock_was_held_during_query.append(limiter._lock.locked())
+
+        def fetchone(self):
+            return {"count": 0, "reset_at": 9999999999.0}
+
+    class FakeStorage:
+        is_postgres = True
+
+        @contextmanager
+        def _get_cursor(self):
+            yield FakeCursor()
+
+    limiter = RateLimiter(FakeStorage())
+    allowed, remaining, retry_after = limiter.check(
+        bucket="pg_test",
+        subject="user_1",
+        limit=5,
+        window_seconds=60,
+        now_epoch=1000.0,
+    )
+    assert allowed is True
+    assert remaining == 4
+    assert retry_after == 0.0
+    assert lock_was_held_during_query
+    assert not any(lock_was_held_during_query)

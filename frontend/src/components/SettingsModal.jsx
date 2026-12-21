@@ -214,6 +214,8 @@ export default function SettingsModal({ isOpen, onClose, currentUser = null, isO
     }
   };
 
+  const isEditingExisting = Boolean(editingId && savedKeys.some((k) => k.id === editingId));
+
   const handleTestConnection = async () => {
     if (!baseUrl.trim() || !modelName.trim()) {
       setTestResult({ success: false, message: 'Please enter API Base URL and Model Name to test.' });
@@ -227,6 +229,7 @@ export default function SettingsModal({ isOpen, onClose, currentUser = null, isO
         api_base_url: baseUrl.trim(),
         api_key: apiKey.trim() || undefined,
         model_name: modelName.trim(),
+        profile_id: isEditingExisting ? editingId : undefined,
       });
       setTestResult(res);
     } catch (err) {
@@ -235,8 +238,6 @@ export default function SettingsModal({ isOpen, onClose, currentUser = null, isO
       setTesting(false);
     }
   };
-
-  const isEditingExisting = Boolean(editingId && savedKeys.some((k) => k.id === editingId));
 
   return (
     <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">

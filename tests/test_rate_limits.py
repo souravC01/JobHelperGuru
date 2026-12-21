@@ -212,19 +212,21 @@ def test_rate_limiter_cleanup_expired():
     assert cleaned >= 1
 
 
-def test_get_client_ip_render_proxy_header():
+def test_get_client_ip_vercel_and_ignores_legacy_render_header():
     from backend.services.rate_limiter import get_client_ip
     from unittest.mock import MagicMock
 
-    req = MagicMock()
-    req.headers = {"render-proxy-client-ip": "198.51.100.42"}
-    req.client.host = "10.0.0.1"
+    req_render = MagicMock()
+    req_render.headers = {"render-proxy-client-ip": "198.51.100.42"}
+    req_render.client.host = "10.0.0.1"
+    # Legacy Render proxy header is no longer trusted
+    assert get_client_ip(req_render, trust_proxy_headers=True) == "10.0.0.1"
 
-    # With trust_proxy_headers=True, Render client IP is preferred
-    assert get_client_ip(req, trust_proxy_headers=True) == "198.51.100.42"
-
-    # With trust_proxy_headers=False, proxy header is ignored
-    assert get_client_ip(req, trust_proxy_headers=False) == "10.0.0.1"
+    req_vercel = MagicMock()
+    req_vercel.headers = {"x-vercel-forwarded-for": "1.2.3.4, 198.51.100.42"}
+    req_vercel.client.host = "10.0.0.1"
+    assert get_client_ip(req_vercel, trust_proxy_headers=True) == "198.51.100.42"
+    assert get_client_ip(req_vercel, trust_proxy_headers=False) == "10.0.0.1"
 
 
 def test_get_client_ip_x_forwarded_for():
@@ -232,7 +234,8 @@ def test_get_client_ip_x_forwarded_for():
     from unittest.mock import MagicMock
 
     req = MagicMock()
-    req.headers = {"x-forwarded-for": "203.0.113.195, 10.0.0.1"}
+    # Cloud Run / edge proxy appends the peer IP as the rightmost hop
+    req.headers = {"x-forwarded-for": "1.2.3.4, 203.0.113.195"}
     req.client.host = "10.0.0.1"
 
     assert get_client_ip(req, trust_proxy_headers=True) == "203.0.113.195"

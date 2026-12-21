@@ -830,23 +830,41 @@ def delete_profile(profile_id: str, current_user: User = Depends(get_current_use
 def test_ai(req: SettingsUpdate, current_user: User = Depends(get_current_user)):
     _check_user_ai_rate_limit(current_user.id)
     try:
-        api_key = req.api_key
+        api_key = (req.api_key or "").strip()
+        raw_base_url = (req.api_base_url or "").strip()
         if not api_key:
-            s = storage.get_settings(user_id=current_user.id)
-            if s.active_profile_id:
-                api_key = storage.get_provider_profile_secret(s.active_profile_id, user_id=current_user.id)
-                if not api_key:
-                    prof = storage.get_provider_profile(s.active_profile_id, user_id=current_user.id)
-                    if prof and prof.needs_reentry:
-                        return {
-                            "success": False,
-                            "message": "The server encryption key was changed since this provider key was saved. Please re-enter your API key and click 'Save & Activate Key'.",
-                        }
+            if not req.profile_id:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            prof = storage.get_provider_profile(req.profile_id, user_id=current_user.id)
+            if not prof:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            stored_url = (prof.api_base_url or "").strip().rstrip("/").lower()
+            requested_url = raw_base_url.rstrip("/").lower()
+            if not stored_url or stored_url != requested_url:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            if prof.needs_reentry:
+                return {
+                    "success": False,
+                    "message": "The server encryption key was changed since this provider key was saved. Please re-enter your API key and click 'Save & Activate Key'.",
+                }
+            api_key = storage.get_provider_profile_secret(req.profile_id, user_id=current_user.id)
             if not api_key:
-                api_key = s.api_key
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
         ai = AIEngine(
-            api_base_url=req.api_base_url or "https://integrate.api.nvidia.com/v1",
-            api_key=api_key or "",
+            api_base_url=raw_base_url or "https://integrate.api.nvidia.com/v1",
+            api_key=api_key,
             model_name=req.model_name or "nvidia/nemotron-4-340b-instruct",
         )
         client = ai._get_client()
