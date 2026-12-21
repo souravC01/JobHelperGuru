@@ -914,3 +914,80 @@ Return strict JSON:
             except Exception as e:
                 raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
+    # --- 6. Conversational Fact Vault Assistant ---
+    def run_vault_assistant(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Interpret a candidate message against the non-PII vault summary and propose grounded mutations."""
+        with self._client_scope() as client:
+            if not client:
+                raise RuntimeError("AI provider API key is required for the vault assistant.")
+            system_prompt = (
+                "You are a strict, helpful Candidate Fact Vault assistant.\n"
+                "Respond to the candidate's message using ONLY the provided non-PII vault summary "
+                "and conversation history.\n"
+                "Rules:\n"
+                "- Return strict JSON only with keys \"reply\", \"needs_clarification\", and \"mutations\".\n"
+                "- Schema:\n"
+                "  {\"reply\": \"...\", \"needs_clarification\": false, \"mutations\": [\n"
+                "    {\"action\": \"add_entry\", \"user_quote\": \"...\", "
+                "\"kind\": \"work|internship|project|education|certification\", \"title\": \"...\", "
+                "\"organization\": \"\", \"location\": \"\", \"start_date\": \"\", \"end_date\": \"\", "
+                "\"is_current\": false, \"project_url\": \"\"},\n"
+                "    {\"action\": \"add_fact\", \"user_quote\": \"...\", \"entry_id\": \"id-or-null\", "
+                "\"kind\": \"bullet|skill|metric|tool|coursework\", \"value_text\": \"...\"},\n"
+                "    {\"action\": \"replace_fact\", \"user_quote\": \"...\", \"fact_id\": \"...\", "
+                "\"value_text\": \"...\"},\n"
+                "    {\"action\": \"rename_entry\", \"user_quote\": \"...\", \"entry_id\": \"...\", "
+                "\"title\": \"...\", \"organization\": \"optional\", \"start_date\": \"optional\", "
+                "\"end_date\": \"optional\"},\n"
+                "    {\"action\": \"exclude_fact\", \"user_quote\": \"...\", \"fact_id\": \"...\", "
+                "\"exclusion_note\": \"optional\"}\n"
+                "  ]}\n"
+                "- Every mutation MUST include \"user_quote\" copied verbatim from a user message "
+                "(never from assistant messages or vault entries).\n"
+                "- Never invent, infer, or embellish facts, metrics, skills, dates, titles, or URLs.\n"
+                "- If the target entry/fact or requested change is ambiguous, set "
+                "\"needs_clarification\": true, \"mutations\": [], and ask one concise question in \"reply\".\n"
+                "- Never use unicode em-dashes or en-dashes in \"reply\"; use standard hyphens (-)."
+            )
+            request_kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 1500,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                except Exception as exc:
+                    if "response_format" not in str(exc).lower():
+                        raise
+                    fallback_kwargs = dict(request_kwargs)
+                    fallback_kwargs.pop("response_format", None)
+                    resp = client.chat.completions.create(**fallback_kwargs)
+                raw_content = extract_raw_content_from_response(resp)
+                data = extract_json_from_llm_response(raw_content)
+                if not isinstance(data, dict):
+                    raise ValueError("Vault assistant response must be a JSON object.")
+                reply = sanitize_dashes(str(data.get("reply") or "")).strip()
+                raw_clarify = data.get("needs_clarification", False)
+                if isinstance(raw_clarify, bool):
+                    needs_clarification = raw_clarify
+                else:
+                    needs_clarification = str(raw_clarify).strip().lower() == "true"
+                mutations = data.get("mutations", [])
+                if mutations is None:
+                    mutations = []
+                if not isinstance(mutations, list):
+                    raise ValueError("Vault assistant response field 'mutations' must be a list.")
+                return {
+                    "reply": reply,
+                    "needs_clarification": needs_clarification,
+                    "mutations": mutations,
+                }
+            except Exception as e:
+                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+

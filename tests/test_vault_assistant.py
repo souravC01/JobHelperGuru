@@ -1,0 +1,487 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from backend.models_vault import (
+    VaultContactProfile,
+    VaultEntryCreate,
+    VaultFactCreate,
+)
+from backend.repositories.vault import compute_dedup_key
+from backend.services.ai_engine import AIEngine
+from backend.services.vault_assistant import (
+    AssistantMessage,
+    VaultAssistantRequest,
+    VaultAssistantService,
+)
+from backend.storage import StorageService
+
+
+def _create_user_and_repo(tmp_path):
+    storage = StorageService(db_path=str(tmp_path / "vault_assistant.db"), force_sqlite=True)
+    user = storage.create_user(
+        email="alice@example.test",
+        hashed_password="not-used-in-assistant-test",
+        name="Alice Smith",
+        email_verified=True,
+    )
+    return storage, storage.vault, user.id
+
+
+def test_assistant_applies_verified_add_and_replace_mutations(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(
+                kind="work",
+                title="Software Engineer",
+                organization="Acme Corp",
+                start_date="2023",
+                end_date="2025",
+            ),
+        )
+        old_fact = repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(
+                entry_id=entry.id,
+                kind="skill",
+                value_text="PostgreSQL",
+                quote_text="PostgreSQL",
+            ),
+        )
+        old_dedup_key = old_fact.dedup_key
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class StubAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Added your Rust project, added a Redis bullet, and updated PostgreSQL to CockroachDB.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "StreamRouter",
+                            "organization": "Open Source",
+                            "start_date": "2024",
+                            "end_date": "2025",
+                            "user_quote": "add my open source project StreamRouter from 2024 to 2025",
+                        },
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "bullet",
+                            "value_text": "Cut API latency by 45% with Redis",
+                            "user_quote": "cut   api latency by 45% with redis",
+                        },
+                        {
+                            "action": "replace_fact",
+                            "fact_id": old_fact.id,
+                            "value_text": "CockroachDB",
+                            "user_quote": "replace postgresql with cockroachdb",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        req = VaultAssistantRequest(
+            message=(
+                "Please add my open source project StreamRouter from 2024 to 2025, "
+                "note that I cut API latency by 45% with Redis at Acme, "
+                "and replace PostgreSQL with CockroachDB."
+            )
+        )
+        resp = service.handle_message(user_id, req, StubAI())
+
+        assert resp.needs_clarification is False
+        assert resp.rejected_count == 0
+        assert len(resp.applied_changes) == 3
+        assert [c.action for c in resp.applied_changes] == [
+            "add_entry",
+            "add_fact",
+            "replace_fact",
+        ]
+        assert resp.vault_hash != initial_hash
+
+        view = repo.get_vault_view(user_id)
+        entries_by_title = {group.entry.title: group for group in view.entries}
+        assert "StreamRouter" in entries_by_title
+        added_entry = entries_by_title["StreamRouter"].entry
+        assert added_entry.kind == "project"
+        assert added_entry.organization == "Open Source"
+        assert added_entry.start_date == "2024"
+        assert added_entry.end_date == "2025"
+
+        acme_facts = entries_by_title["Software Engineer"].facts
+        assert len(acme_facts) == 2
+
+        bullet_fact = next(f for f in acme_facts if f.kind == "bullet")
+        assert bullet_fact.status == "approved"
+        assert bullet_fact.alternatives[0].value_text == "Cut API latency by 45% with Redis"
+        assert bullet_fact.alternatives[0].sources[0].source_kind == "manual"
+        assert (
+            bullet_fact.alternatives[0].sources[0].quote_text
+            == "cut   api latency by 45% with redis"
+        )
+
+        replaced = repo.get_fact(user_id, old_fact.id)
+        assert replaced is not None
+        assert replaced.status == "approved"
+        chosen_alt = next(
+            alt for alt in replaced.alternatives if alt.id == replaced.chosen_alternative_id
+        )
+        assert chosen_alt.value_text == "CockroachDB"
+        assert replaced.dedup_key != old_dedup_key
+        assert replaced.dedup_key == compute_dedup_key("skill", entry.id, "CockroachDB")
+    finally:
+        storage.close()
+
+
+def test_assistant_rejects_ungrounded_mutation_not_in_user_message(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        other_user = storage.create_user(
+            email="bob@example.test",
+            hashed_password="not-used-in-assistant-test",
+            name="Bob Jones",
+            email_verified=True,
+        )
+        foreign_entry = repo.create_entry(
+            other_user.id,
+            VaultEntryCreate(kind="work", title="Staff Engineer", organization="OtherCo"),
+        )
+        foreign_fact = repo.create_manual_fact(
+            other_user.id,
+            VaultFactCreate(entry_id=foreign_entry.id, kind="skill", value_text="Go"),
+        )
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="Developer", organization="Acme"),
+        )
+        existing_fact = repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(entry_id=entry.id, kind="skill", value_text="Python"),
+        )
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class PoisonedAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Tried to apply updates.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        # Quote absent from all user utterances
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "skill",
+                            "value_text": "Kubernetes",
+                            "user_quote": "I deployed clusters on Kubernetes",
+                        },
+                        # Quote appears ONLY in assistant history message, not user message
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "skill",
+                            "value_text": "Terraform",
+                            "user_quote": "Should I add Terraform?",
+                        },
+                        # Empty user_quote
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "GhostProject",
+                            "user_quote": "   ",
+                        },
+                        # Foreign user's entry_id even with grounded quote
+                        {
+                            "action": "rename_entry",
+                            "entry_id": foreign_entry.id,
+                            "title": "Hacked Title",
+                            "user_quote": "add python experience",
+                        },
+                        # Foreign user's fact_id even with grounded quote
+                        {
+                            "action": "exclude_fact",
+                            "fact_id": foreign_fact.id,
+                            "user_quote": "add python experience",
+                        },
+                        # Invalid entry kind even with grounded quote
+                        {
+                            "action": "add_entry",
+                            "kind": "hobby",
+                            "title": "Chess",
+                            "user_quote": "add python experience",
+                        },
+                        # Duplicate fact value (ValueError in repo) even with grounded quote
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry.id,
+                            "kind": "skill",
+                            "value_text": "Python",
+                            "user_quote": "add python experience",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        req = VaultAssistantRequest(
+            message="Please add Python experience to my Acme role.",
+            history=[
+                AssistantMessage(role="assistant", content="Should I add Terraform?"),
+            ],
+        )
+        resp = service.handle_message(user_id, req, PoisonedAI())
+
+        assert resp.applied_changes == []
+        assert resp.rejected_count == 7
+        assert resp.needs_clarification is False
+        assert resp.vault_hash == initial_hash
+
+        view = repo.get_vault_view(user_id)
+        assert len(view.entries) == 1
+        assert len(view.entries[0].facts) == 1
+        assert view.entries[0].facts[0].id == existing_fact.id
+        assert repo.get_entry(other_user.id, foreign_entry.id).title == "Staff Engineer"
+        assert repo.get_fact(other_user.id, foreign_fact.id).status == "approved"
+    finally:
+        storage.close()
+
+
+def test_assistant_returns_clarifying_question_without_mutating_vault(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        entry_a = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="Engineer", organization="Acme"),
+        )
+        entry_b = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="Senior Engineer", organization="Beta"),
+        )
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class ClarifyAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Which role should I add GraphQL to: Acme or Beta?",
+                    "needs_clarification": True,
+                    # Even if the model mistakenly emits a mutation, it must NOT be applied.
+                    "mutations": [
+                        {
+                            "action": "add_fact",
+                            "entry_id": entry_a.id,
+                            "kind": "skill",
+                            "value_text": "GraphQL",
+                            "user_quote": "add GraphQL",
+                        }
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="Can you add GraphQL to my job?"),
+            ClarifyAI(),
+        )
+
+        assert resp.needs_clarification is True
+        assert "Acme or Beta" in resp.reply
+        assert resp.applied_changes == []
+        assert resp.rejected_count == 0
+        assert resp.vault_hash == initial_hash
+
+        view = repo.get_vault_view(user_id)
+        for group in view.entries:
+            assert group.facts == []
+        assert {g.entry.id for g in view.entries} == {entry_a.id, entry_b.id}
+    finally:
+        storage.close()
+
+
+def test_assistant_omits_contact_pii_from_llm_payload(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        repo.upsert_contact_profile(
+            user_id,
+            VaultContactProfile(
+                full_name="Alice Secretname",
+                phone="415-555-0199",
+                email="alice.private@example.org",
+                location="Austin, TX",
+                work_authorization="US Citizen",
+                linkedin_url="https://linkedin.com/in/alice-private",
+                github_url="https://github.com/alice-private",
+                portfolio_url="https://alice-private.dev",
+            ),
+        )
+        repo.create_source(
+            user_id,
+            name="resume.pdf",
+            raw_text="Alice Secretname | alice.private@example.org | 415-555-0199",
+        )
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="Backend Engineer", organization="Acme"),
+        )
+        repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(entry_id=entry.id, kind="skill", value_text="FastAPI"),
+        )
+
+        captured_payloads = []
+
+        class CaptureAI:
+            def run_vault_assistant(self, payload):
+                captured_payloads.append(payload)
+                return {
+                    "reply": "Your vault currently lists FastAPI under Backend Engineer at Acme.",
+                    "needs_clarification": False,
+                    "mutations": [],
+                }
+
+        service = VaultAssistantService(repo)
+        service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="What skills are in my vault?"),
+            CaptureAI(),
+        )
+
+        assert len(captured_payloads) == 1
+        payload = captured_payloads[0]
+        serialized = json.dumps(payload).lower()
+
+        forbidden_tokens = [
+            "contact_profile",
+            "sources",
+            "raw_text",
+            "alice secretname",
+            "415-555-0199",
+            "alice.private@example.org",
+            "austin, tx",
+            "us citizen",
+            "linkedin.com/in/alice-private",
+            "github.com/alice-private",
+            "alice-private.dev",
+        ]
+        for token in forbidden_tokens:
+            assert token not in serialized, f"Leaked {token!r} in payload: {serialized}"
+
+        assert entry.id in json.dumps(payload)
+        assert "FastAPI" in json.dumps(payload)
+    finally:
+        storage.close()
+
+
+def test_assistant_applies_rename_entry_and_exclude_fact_and_multi_turn_quote(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="SWE Intern", organization="Acme"),
+        )
+        fact = repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(entry_id=entry.id, kind="skill", value_text="jQuery"),
+        )
+
+        class StubAI:
+            def run_vault_assistant(self, payload):
+                assert len(payload["history"]) == 2
+                return {
+                    "reply": "Renamed your role and excluded jQuery.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        {
+                            "action": "rename_entry",
+                            "entry_id": entry.id,
+                            "title": "Software Engineer Intern",
+                            "user_quote": "rename SWE Intern to Software Engineer Intern",
+                        },
+                        {
+                            "action": "exclude_fact",
+                            "fact_id": fact.id,
+                            "exclusion_note": "Outdated frontend skill",
+                            "user_quote": "exclude jQuery from Acme",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        req = VaultAssistantRequest(
+            message="Yes, go ahead and apply both changes.",
+            history=[
+                AssistantMessage(
+                    role="user",
+                    content="Please rename SWE Intern to Software Engineer Intern and exclude jQuery from Acme.",
+                ),
+                AssistantMessage(
+                    role="assistant",
+                    content="I can rename that entry and exclude jQuery. Shall I proceed?",
+                ),
+            ],
+        )
+        resp = service.handle_message(user_id, req, StubAI())
+
+        assert resp.rejected_count == 0
+        assert [c.action for c in resp.applied_changes] == ["rename_entry", "exclude_fact"]
+        assert repo.get_entry(user_id, entry.id).title == "Software Engineer Intern"
+        excluded = repo.get_fact(user_id, fact.id)
+        assert excluded.status == "excluded"
+        assert excluded.exclusion_note == "Outdated frontend skill"
+    finally:
+        storage.close()
+
+
+def test_ai_engine_run_vault_assistant_contract(monkeypatch):
+    offline_engine = AIEngine(api_key=None)
+    with pytest.raises(RuntimeError, match="AI provider API key is required"):
+        offline_engine.run_vault_assistant({"message": "hello"})
+
+    online_engine = AIEngine(
+        api_base_url="https://api.openai.com/v1",
+        api_key="sk-test-assistant",
+        model_name="gpt-4o-mini",
+    )
+    recorded_kwargs = []
+    closed = {"called": False}
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            recorded_kwargs.append(kwargs)
+            if len(recorded_kwargs) == 1 and "response_format" in kwargs:
+                raise ValueError("Unsupported parameter: response_format")
+            msg = SimpleNamespace(
+                content=(
+                    '{"reply": "Done \u2014 updated.", "needs_clarification": false, '
+                    '"mutations": []}'
+                ),
+                reasoning_content=None,
+                model_extra={},
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    class FakeClient:
+        chat = SimpleNamespace(completions=FakeCompletions())
+
+        def close(self):
+            closed["called"] = True
+
+    monkeypatch.setattr(online_engine, "_get_client", lambda: FakeClient())
+    result = online_engine.run_vault_assistant({"vault": {"entries": []}, "message": "hi"})
+
+    assert result == {
+        "reply": "Done - updated.",
+        "needs_clarification": False,
+        "mutations": [],
+    }
+    assert closed["called"] is True
+    assert recorded_kwargs[0]["temperature"] == 0.0
+    assert recorded_kwargs[0]["max_tokens"] == 1500
+    assert recorded_kwargs[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in recorded_kwargs[1]
+    system_prompt = recorded_kwargs[0]["messages"][0]["content"]
+    assert "user_quote" in system_prompt
+    assert "needs_clarification" in system_prompt
