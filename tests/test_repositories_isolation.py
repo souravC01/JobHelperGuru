@@ -287,3 +287,143 @@ def test_storage_facade_is_thin():
     storage_file = Path(__file__).resolve().parents[1] / "backend" / "storage.py"
     line_count = len(storage_file.read_text(encoding="utf-8").splitlines())
     assert line_count <= 350, f"backend/storage.py has {line_count} lines (expected <= 350)"
+
+
+def test_stale_legacy_api_key_never_shadows_active_profile_or_url_change(tmp_path, monkeypatch):
+    from backend import main as backend_main
+    from backend.models import Settings
+    from backend.services.encryption import encrypt_value
+
+    db_path, engine, settings_repo, _, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-stale-legacy"
+        # Seed stale legacy api_key and saved_keys rows.
+        with engine.cursor() as cursor:
+            cursor.execute(
+                engine.format_sql("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)"),
+                (uid, "api_key", encrypt_value("sk-stale-legacy-9999")),
+            )
+            cursor.execute(
+                engine.format_sql("INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)"),
+                (uid, "saved_keys", encrypt_value('[{"api_key":"sk-stale-legacy-9999"}]')),
+            )
+
+        # Creating an active profile clears stale legacy secret rows.
+        profile = settings_repo.create_provider_profile(
+            user_id=uid,
+            profile_in=ProviderProfileCreate(
+                name="Active Profile",
+                api_base_url="https://api.openai.com/v1",
+                model_name="gpt-4o",
+                api_key="sk-active-profile-1111",
+                is_active=True,
+            ),
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute(
+                "SELECT key FROM user_settings WHERE user_id = ? AND key IN ('api_key', 'saved_keys')",
+                (uid,),
+            ).fetchall() == []
+            # Re-inject a stale legacy row to prove active profile stays authoritative even if present.
+            conn.execute(
+                "INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)",
+                (uid, "api_key", encrypt_value("sk-stale-shadow-8888")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Changing api_base_url without a new api_key clears profile secret and ignores stale legacy row.
+        settings_repo.update_provider_profile(
+            profile.id,
+            uid,
+            ProviderProfileUpdate(api_base_url="https://other.example.test/v1"),
+        )
+        assert settings_repo.get_provider_profile_secret(profile.id, uid) is None
+        s = settings_repo.get_settings(user_id=uid)
+        assert s.has_api_key is False
+        assert s.key_suffix is None
+        assert s.api_key == ""
+
+        # Activate clears stale legacy rows as well.
+        settings_repo.activate_provider_profile(profile.id, uid)
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute(
+                "SELECT key FROM user_settings WHERE user_id = ? AND key IN ('api_key', 'saved_keys')",
+                (uid,),
+            ).fetchall() == []
+            # Re-inject stale row and verify delete_provider_profile on active profile removes it.
+            conn.execute(
+                "INSERT INTO user_settings (user_id, key, value) VALUES (?, ?, ?)",
+                (uid, "api_key", encrypt_value("sk-stale-delete-7777")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        settings_repo.delete_provider_profile(profile.id, uid)
+        conn = sqlite3.connect(db_path)
+        try:
+            assert conn.execute(
+                "SELECT key FROM user_settings WHERE user_id = ? AND key IN ('api_key', 'saved_keys')",
+                (uid,),
+            ).fetchall() == []
+        finally:
+            conn.close()
+
+        # Verify get_ai_engine never falls back to settings.api_key when active_profile_id is set.
+        class _FakeStorage:
+            def get_settings(self, user_id):
+                return Settings(
+                    api_base_url="https://other.example.test/v1",
+                    api_key="sk-must-not-be-used",
+                    model_name="gpt-4o",
+                    use_offline_mode=False,
+                    active_profile_id="prof-cleared",
+                )
+
+            def get_provider_profile_secret(self, profile_id, user_id):
+                return None
+
+        monkeypatch.setattr(backend_main, "storage", _FakeStorage())
+        ai = backend_main.get_ai_engine(user_id=uid)
+        assert not ai.api_key
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    "bad_updates",
+    [
+        {"user_id": "attacker"},
+        {"id": "other-id"},
+        {"created_at": "1999-01-01T00:00:00+00:00"},
+        {"date_added": "1999-01-01"},
+        {"company = 'x'; --": "y"},
+        {"user_id": None},
+    ],
+)
+def test_update_application_rejects_disallowed_columns(tmp_path, bad_updates):
+    db_path, engine, _, apps_repo, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-owner"
+        created = apps_repo.add_application(
+            ApplicationCreate(company="Safe Co", role="Engineer", status=ApplicationStatus.WISHLIST),
+            user_id=uid,
+        )
+        with pytest.raises(ValueError, match="Disallowed application update field"):
+            apps_repo.update_application(created.id, bad_updates, user_id=uid)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT id, user_id, company FROM applications WHERE id = ?",
+                (created.id,),
+            ).fetchone()
+            assert row == (created.id, uid, "Safe Co")
+        finally:
+            conn.close()
+    finally:
+        engine.close()

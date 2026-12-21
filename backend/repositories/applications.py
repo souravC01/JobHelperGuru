@@ -17,6 +17,22 @@ from backend.repositories.base import (
 )
 from backend.repositories.settings import SettingsRepository
 
+UPDATABLE_APPLICATION_COLUMNS = frozenset({
+    "company",
+    "role",
+    "status",
+    "location",
+    "salary",
+    "url",
+    "canonical_url",
+    "required_skills",
+    "ats_keywords",
+    "application_date",
+    "follow_up_date",
+    "notes",
+    "best_resume_id",
+})
+
 
 def _parse_json_list(raw: Any) -> List[str]:
     if not raw:
@@ -330,6 +346,11 @@ class ApplicationsRepository:
         if isinstance(updates, ApplicationUpdate):
             update_dict = updates.model_dump(exclude_unset=True)
         else:
+            invalid_keys = sorted(set(updates.keys()) - UPDATABLE_APPLICATION_COLUMNS)
+            if invalid_keys:
+                raise ValueError(
+                    f"Disallowed application update field(s): {', '.join(invalid_keys)}"
+                )
             update_dict = {k: v for k, v in updates.items() if v is not None}
 
         if "url" in update_dict:

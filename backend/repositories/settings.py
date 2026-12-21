@@ -88,18 +88,22 @@ class SettingsRepository:
             else None
         )
 
-        has_api_key = bool(api_key)
-        key_suffix = (
-            api_key[-4:]
-            if (api_key and len(api_key) >= 4)
-            else (api_key if api_key else None)
-        )
-
-        if user_id and active_profile_id and not has_api_key:
+        if user_id and active_profile_id:
             active_profile = self.get_provider_profile(active_profile_id, user_id)
+            api_key = ""
             if active_profile:
                 has_api_key = active_profile.has_api_key
                 key_suffix = active_profile.key_suffix
+            else:
+                has_api_key = False
+                key_suffix = None
+        else:
+            has_api_key = bool(api_key)
+            key_suffix = (
+                api_key[-4:]
+                if (api_key and len(api_key) >= 4)
+                else (api_key if api_key else None)
+            )
 
         return Settings(
             api_base_url=settings_map.get("api_base_url", defaults.api_base_url),
@@ -172,6 +176,15 @@ class SettingsRepository:
                 (key,),
             )
 
+    def _delete_legacy_secret_rows(self, cursor: Any, user_id: str) -> None:
+        cursor.execute(
+            self.engine.format_sql(
+                "DELETE FROM user_settings "
+                "WHERE user_id = ? AND key IN ('api_key', 'saved_keys')"
+            ),
+            (user_id,),
+        )
+
     def _deactivate_user_profiles(self, cursor: Any, user_id: str) -> None:
         if self.engine.is_postgres:
             cursor.execute(
@@ -239,6 +252,7 @@ class SettingsRepository:
         with self.engine.cursor() as cursor:
             if is_active:
                 self._deactivate_user_profiles(cursor, uid)
+                self._delete_legacy_secret_rows(cursor, uid)
             cursor.execute(
                 self.engine.format_sql(
                     "INSERT INTO provider_profiles "
@@ -387,13 +401,7 @@ class SettingsRepository:
 
             if migrated:
                 with self.engine.cursor() as cursor:
-                    cursor.execute(
-                        self.engine.format_sql(
-                            "DELETE FROM user_settings "
-                            "WHERE user_id = ? AND key IN ('api_key', 'saved_keys')"
-                        ),
-                        (user_id,),
-                    )
+                    self._delete_legacy_secret_rows(cursor, user_id)
 
             return migrated
         except Exception:
@@ -487,6 +495,7 @@ class SettingsRepository:
         with self.engine.cursor() as cursor:
             if is_active and not existing.is_active:
                 self._deactivate_user_profiles(cursor, uid)
+                self._delete_legacy_secret_rows(cursor, uid)
 
             sql = (
                 "UPDATE provider_profiles SET name = ?, api_base_url = ?, model_name = ?, "
@@ -528,6 +537,7 @@ class SettingsRepository:
 
         with self.engine.cursor() as cursor:
             self._deactivate_user_profiles(cursor, uid)
+            self._delete_legacy_secret_rows(cursor, uid)
             if self.engine.is_postgres:
                 cursor.execute(
                     self.engine.format_sql(
@@ -573,6 +583,8 @@ class SettingsRepository:
                 ),
                 (profile_id, uid),
             )
+            if was_active:
+                self._delete_legacy_secret_rows(cursor, uid)
 
         if was_active:
             self.update_settings(

@@ -205,11 +205,10 @@ def get_ai_engine(user_id: Optional[str] = None) -> AIEngine:
             api_key="",
             model_name="offline-heuristic",
         )
-    api_key = settings.api_key
     if settings.active_profile_id:
-        profile_key = storage.get_provider_profile_secret(settings.active_profile_id, user_id=user_id)
-        if profile_key:
-            api_key = profile_key
+        api_key = storage.get_provider_profile_secret(settings.active_profile_id, user_id=user_id) or ""
+    else:
+        api_key = settings.api_key
     return AIEngine(
         api_base_url=settings.api_base_url,
         api_key=api_key,
