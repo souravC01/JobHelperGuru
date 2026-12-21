@@ -1,0 +1,289 @@
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from backend.db.engine import DatabaseEngine
+from backend.db.migrate import run_migrations
+from backend.models import (
+    ApplicationCreate,
+    ApplicationStatus,
+    ProviderProfileCreate,
+    ProviderProfileUpdate,
+    SettingsUpdate,
+)
+from backend.repositories import (
+    ApplicationsRepository,
+    ResumesRepository,
+    SettingsRepository,
+    canonical_posting_url,
+)
+from backend.storage import StorageService
+
+
+def _make_repos(tmp_path):
+    db_path = str(tmp_path / "repo_test.db")
+    engine = DatabaseEngine(db_path=db_path, force_sqlite=True)
+    run_migrations(db_path=db_path)
+    settings_repo = SettingsRepository(engine)
+    apps_repo = ApplicationsRepository(engine, settings_repo=settings_repo)
+    resumes_repo = ResumesRepository(engine)
+    return db_path, engine, settings_repo, apps_repo, resumes_repo
+
+
+@pytest.mark.parametrize("bad_user_id", [None, "", "   "])
+def test_repositories_reject_empty_or_none_user_id(tmp_path, bad_user_id):
+    _, engine, settings_repo, apps_repo, resumes_repo = _make_repos(tmp_path)
+    try:
+        # ResumesRepository
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.get_resumes(user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.get_resume("res-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.add_resume("Name", "Content", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.update_resume("res-1", name="New", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.delete_resume("res-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.count_user_resumes(bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.get_user_upload_bytes(bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.reserve_upload_bytes(
+                user_id=bad_user_id,
+                size_bytes=10,
+                max_storage_bytes=1024,
+            )
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.finalize_attachment("att-1", "key", "local", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.create_attachment(bad_user_id, "local", "key")
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.get_attachment("att-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.get_attachment_by_key("key", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.update_attachment_deletion_state("att-1", "pending", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            resumes_repo.delete_attachment("att-1", user_id=bad_user_id)
+
+        # ApplicationsRepository
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.get_applications(user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.get_application("app-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.find_existing_application("https://example.com/j", "Co", "Role", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.add_application(ApplicationCreate(company="Co", role="Role"), user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.update_application("app-1", {"notes": "x"}, user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            apps_repo.delete_application("app-1", user_id=bad_user_id)
+
+        # SettingsRepository
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.get_settings(user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.update_settings(SettingsUpdate(model_name="m"), user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.get_provider_profiles(user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.create_provider_profile(
+                user_id=bad_user_id,
+                profile_in=ProviderProfileCreate(
+                    name="P",
+                    api_base_url="https://api.example.com/v1",
+                    model_name="m",
+                    api_key="sk-test",
+                ),
+            )
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.get_provider_profile("prof-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.get_provider_profile_secret("prof-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.update_provider_profile(
+                "prof-1", user_id=bad_user_id, updates=ProviderProfileUpdate(name="New")
+            )
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.activate_provider_profile("prof-1", user_id=bad_user_id)
+        with pytest.raises(ValueError, match="user_id is required"):
+            settings_repo.delete_provider_profile("prof-1", user_id=bad_user_id)
+    finally:
+        engine.close()
+
+
+def test_update_provider_profile_clears_secret_when_base_url_changes(tmp_path):
+    _, engine, settings_repo, _, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-url-change"
+        created = settings_repo.create_provider_profile(
+            user_id=uid,
+            profile_in=ProviderProfileCreate(
+                name="Primary",
+                api_base_url="https://api.openai.com/v1",
+                model_name="gpt-4o",
+                api_key="sk-original-secret-1234",
+                is_active=True,
+            ),
+        )
+        assert created.has_api_key is True
+        assert settings_repo.get_provider_profile_secret(created.id, uid) == "sk-original-secret-1234"
+
+        # Changing only name or model_name preserves the encrypted key.
+        renamed = settings_repo.update_provider_profile(
+            created.id,
+            uid,
+            ProviderProfileUpdate(name="Renamed", model_name="gpt-4.1-mini"),
+        )
+        assert renamed is not None
+        assert renamed.has_api_key is True
+        assert renamed.key_suffix == "1234"
+        assert settings_repo.get_provider_profile_secret(created.id, uid) == "sk-original-secret-1234"
+
+        # Changing api_base_url without a new api_key clears api_key_encrypted and key_suffix.
+        redirected = settings_repo.update_provider_profile(
+            created.id,
+            uid,
+            ProviderProfileUpdate(api_base_url="https://evil.example.test/v1"),
+        )
+        assert redirected is not None
+        assert redirected.has_api_key is False
+        assert redirected.key_suffix is None
+        assert settings_repo.get_provider_profile_secret(created.id, uid) is None
+    finally:
+        engine.close()
+
+
+def test_provider_profiles_do_not_mirror_api_key_into_user_settings(tmp_path):
+    db_path, engine, settings_repo, _, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-no-mirror"
+        p1 = settings_repo.create_provider_profile(
+            user_id=uid,
+            profile_in=ProviderProfileCreate(
+                name="Profile 1",
+                api_base_url="https://api.openai.com/v1",
+                model_name="gpt-4o",
+                api_key="sk-profile-one-1111",
+                is_active=True,
+            ),
+        )
+        p2 = settings_repo.create_provider_profile(
+            user_id=uid,
+            profile_in=ProviderProfileCreate(
+                name="Profile 2",
+                api_base_url="https://api.groq.com/openai/v1",
+                model_name="llama-3.3-70b",
+                api_key="gsk-profile-two-2222",
+                is_active=False,
+            ),
+        )
+        settings_repo.activate_provider_profile(p2.id, uid)
+        settings_repo.update_provider_profile(p1.id, uid, ProviderProfileUpdate(name="Profile 1 Updated"))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT key FROM user_settings WHERE user_id = ? AND key IN ('api_key', 'saved_keys')",
+                (uid,),
+            ).fetchall()
+            assert rows == []
+        finally:
+            conn.close()
+    finally:
+        engine.close()
+
+
+def test_update_settings_does_not_persist_computed_fields(tmp_path):
+    db_path, engine, settings_repo, _, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-computed-fields"
+        settings_repo.update_settings(
+            SettingsUpdate(
+                model_name="gemini-2.0-flash",
+                default_follow_up_days=10,
+                profile_id="prof-should-not-persist",
+            ),
+            user_id=uid,
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            keys = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT key FROM user_settings WHERE user_id = ?",
+                    (uid,),
+                ).fetchall()
+            }
+            assert "has_api_key" not in keys
+            assert "key_suffix" not in keys
+            assert "profile_id" not in keys
+            assert "model_name" in keys
+            assert "default_follow_up_days" in keys
+        finally:
+            conn.close()
+    finally:
+        engine.close()
+
+
+def test_application_canonical_url_persisted_and_indexed_dedup(tmp_path):
+    db_path, engine, _, apps_repo, _ = _make_repos(tmp_path)
+    try:
+        uid = "user-canon-url"
+        raw_url = "https://Jobs.Example.COM/posting/42/?utm_source=linkedin&ref=share&b=2&a=1"
+        expected_canon = canonical_posting_url(raw_url)
+        assert expected_canon == "https://jobs.example.com/posting/42?a=1&b=2"
+
+        created = apps_repo.add_application(
+            ApplicationCreate(
+                company="Example Inc",
+                role="Backend Engineer",
+                status=ApplicationStatus.WISHLIST,
+                url=raw_url,
+            ),
+            user_id=uid,
+        )
+
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT canonical_url FROM applications WHERE id = ? AND user_id = ?",
+                (created.id, uid),
+            ).fetchone()
+            assert row is not None
+            assert row[0] == expected_canon
+        finally:
+            conn.close()
+
+        matched = apps_repo.find_existing_application(
+            url="https://jobs.example.com/posting/42?a=1&b=2&gclid=xyz",
+            company="Different Name",
+            role="Different Role",
+            user_id=uid,
+        )
+        assert matched is not None
+        assert matched.id == created.id
+
+        # Check query plan uses the (user_id, canonical_url) index.
+        conn = sqlite3.connect(db_path)
+        try:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM applications WHERE user_id = ? AND canonical_url = ?",
+                (uid, expected_canon),
+            ).fetchall()
+            plan_text = " ".join(str(r) for r in plan)
+            assert "idx_applications_user_canonical_url" in plan_text
+        finally:
+            conn.close()
+    finally:
+        engine.close()
+
+
+def test_storage_facade_is_thin():
+    storage_file = Path(__file__).resolve().parents[1] / "backend" / "storage.py"
+    line_count = len(storage_file.read_text(encoding="utf-8").splitlines())
+    assert line_count <= 350, f"backend/storage.py has {line_count} lines (expected <= 350)"
