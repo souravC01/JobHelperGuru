@@ -691,13 +691,19 @@ def test_multi_tenant_auth_and_isolation_all_routes(two_users, monkeypatch):
 def test_url_validation_and_posting_creation_guards(two_users, monkeypatch):
     client, alpha, _ = two_users
 
-    # Unsafe URL schemes rejected with 400 BOTH alone and when raw_text is also provided
+    # Unsafe URL schemes, private IPs, userinfo, and disallowed ports rejected with 400
+    # BOTH alone and when raw_text is also provided (100% offline, zero DNS)
     for bad_url in (
         "javascript:alert(1)",
         "file:///etc/passwd",
         "ftp://jobs.example.test/role",
         "not-a-valid-url",
         "https://bad host/path",
+        "http://127.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost/internal",
+        "http://user:pass@jobs.example.test/role",
+        "https://jobs.example.test:8443/role",
     ):
         r1 = client.post("/api/v3/jobs", headers=alpha, json={"url": bad_url})
         assert r1.status_code == 400, f"Expected 400 for url={bad_url}, got {r1.status_code}"
@@ -962,3 +968,141 @@ def test_partial_failure_placeholder_confirm_and_error_safety(two_users, monkeyp
     assert fail_single.status_code == 502
     assert "sk-super-secret-value-12345" not in fail_single.text
     assert fail_single.json()["detail"]["error_type"] == "ai_api_error"
+
+
+def test_local_short_circuits_and_500_vs_502_error_isolation(two_users, monkeypatch):
+    client, alpha, _ = two_users
+    alpha_user = main.storage.get_user_by_email("alpha@example.test")
+    vault_ids = _seed_approved_vault(alpha_user["id"])
+    stub_ai = _StubTailorAI(vault_ids, api_key="sk-secret-key-99999")
+    monkeypatch.setattr(main, "get_ai_engine", lambda user_id=None: stub_ai)
+
+    # Seed job with extracted requirements and a draft with a bullet
+    job_id = client.post(
+        "/api/v3/jobs",
+        headers=alpha,
+        json={"raw_text": SAMPLE_JOB_TEXT, "title": "Backend Engineer"},
+    ).json()["id"]
+    ext = client.post(f"/api/v3/jobs/{job_id}/requirements", headers=alpha)
+    assert ext.status_code == 200
+    draft_id = client.post(
+        "/api/tailor/drafts",
+        headers=alpha,
+        json={"job_posting_id": job_id},
+    ).json()["id"]
+    sec = client.post(f"/api/tailor/drafts/{draft_id}/sections/work", headers=alpha).json()
+    bullet_id = sec["draft"]["sections"]["work"][0]["bullets"][0]["id"]
+
+    # Reset user_ai_ops quota and remove BYOK key (switch to unconfigured offline engine)
+    with main.storage._get_cursor() as cursor:
+        cursor.execute(
+            main.storage._format_sql("DELETE FROM rate_limits WHERE subject = ?"),
+            (alpha_user["id"],),
+        )
+    monkeypatch.setattr(
+        main,
+        "get_ai_engine",
+        lambda user_id=None: SimpleNamespace(api_key="", model_name="offline-heuristic"),
+    )
+
+    # 1. Missing bullet_id on regenerate -> 404 BEFORE BYOK 409 check!
+    missing_regen = client.post(
+        f"/api/tailor/drafts/{draft_id}/bullets/bul_nonexistent/regenerate",
+        headers=alpha,
+        json={},
+    )
+    assert missing_regen.status_code == 404
+
+    # 2. Cached POST /requirements (force=False) succeeds with 200 without BYOK and burns 0 user_ai_ops
+    cached_req = client.post(f"/api/v3/jobs/{job_id}/requirements", headers=alpha)
+    assert cached_req.status_code == 200, cached_req.text
+    assert len(cached_req.json()["posting"]["requirements"]) == 3
+
+    # Force re-extraction still requires BYOK -> 409
+    forced_req = client.post(f"/api/v3/jobs/{job_id}/requirements?force=true", headers=alpha)
+    assert forced_req.status_code == 409
+
+    # 3. Local short-circuit Q&A (salary + pure work authorization) succeeds without BYOK
+    #    and burns 0 user_ai_ops quota!
+    salary_ans = client.post(
+        f"/api/tailor/drafts/{draft_id}/answers",
+        headers=alpha,
+        json={"question": "What are your salary expectations?"},
+    )
+    assert salary_ans.status_code == 200, salary_ans.text
+    assert salary_ans.json()["needs_user_input"] is True
+
+    work_auth_ans = client.post(
+        f"/api/tailor/drafts/{draft_id}/answers",
+        headers=alpha,
+        json={"question": "Are you legally authorized to work in the US?"},
+    )
+    assert work_auth_ans.status_code == 200, work_auth_ans.text
+    assert work_auth_ans.json()["needs_user_input"] is False
+    assert "Authorized to work in the US" in work_auth_ans.json()["answer_text"]
+
+    # Verify user_ai_ops count is still 0 (full 30 tokens available)
+    limiter = RateLimiter(main.storage)
+    for _ in range(30):
+        allowed, _, _ = limiter.check("user_ai_ops", alpha_user["id"], limit=30, window_seconds=60)
+        assert allowed is True
+
+    # Reset quota and restore configured stub AI to test 500 vs 502 isolation
+    with main.storage._get_cursor() as cursor:
+        cursor.execute(
+            main.storage._format_sql("DELETE FROM rate_limits WHERE subject = ?"),
+            (alpha_user["id"],),
+        )
+    monkeypatch.setattr(main, "get_ai_engine", lambda user_id=None: stub_ai)
+
+    # 4. Unexpected DB/repository error -> generic HTTP 500 (never 502 ai_api_error, never leaks DB text)
+    def _boom_db(*args, **kwargs):
+        raise RuntimeError("sqlite internal secret path /var/lib/private.db")
+
+    monkeypatch.setattr(main.storage.jobs, "update_requirements", _boom_db)
+    db_err_jobs = client.post(f"/api/v3/jobs/{job_id}/requirements?force=true", headers=alpha)
+    assert db_err_jobs.status_code == 500
+    assert db_err_jobs.json() == {"detail": "Internal server error."}
+    assert "private.db" not in db_err_jobs.text
+
+    monkeypatch.setattr(main.storage.tailor, "save_draft_sections", _boom_db)
+    db_err_sec = client.post(f"/api/tailor/drafts/{draft_id}/sections/skills", headers=alpha)
+    assert db_err_sec.status_code == 500
+    assert db_err_sec.json() == {"detail": "Internal server error."}
+    assert "private.db" not in db_err_sec.text
+
+    db_err_all = client.post(f"/api/tailor/drafts/{draft_id}/sections/all", headers=alpha)
+    assert db_err_all.status_code == 500
+    assert db_err_all.json() == {"detail": "Internal server error."}
+    assert "private.db" not in db_err_all.text
+
+    db_err_regen = client.post(
+        f"/api/tailor/drafts/{draft_id}/bullets/{bullet_id}/regenerate",
+        headers=alpha,
+        json={},
+    )
+    assert db_err_regen.status_code == 500
+    assert db_err_regen.json() == {"detail": "Internal server error."}
+    assert "private.db" not in db_err_regen.text
+
+    monkeypatch.setattr(main.storage.tailor, "create_answer", _boom_db)
+    db_err_ans = client.post(
+        f"/api/tailor/drafts/{draft_id}/answers",
+        headers=alpha,
+        json={"question": "Why are you excited about this role?"},
+    )
+    assert db_err_ans.status_code == 500
+    assert db_err_ans.json() == {"detail": "Internal server error."}
+    assert "private.db" not in db_err_ans.text
+
+    # 5. Upstream AI exception still maps to HTTP 502 with API key redacted
+    def _boom_ai(*args, **kwargs):
+        raise RuntimeError("Provider rejected Bearer sk-secret-key-99999 with 503")
+
+    monkeypatch.setattr(stub_ai, "draft_cover_letter_v3", _boom_ai)
+    ai_err_cl = client.post(f"/api/tailor/drafts/{draft_id}/cover-letter", headers=alpha)
+    assert ai_err_cl.status_code == 502
+    assert ai_err_cl.json()["detail"]["error_type"] == "ai_api_error"
+    assert "sk-secret-key-99999" not in ai_err_cl.text
+    assert "[REDACTED]" in ai_err_cl.json()["detail"]["message"]
+

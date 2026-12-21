@@ -13,7 +13,7 @@ from backend.models_tailor import (
 from backend.models_vault import ApprovedVaultFact, ApprovedVaultSnapshot, VaultEntry
 from backend.repositories.base import canonical_posting_url, require_user_id
 from backend.repositories.jobs import JobsRepository
-from backend.services.ai_engine import AIEngine, sanitize_dashes
+from backend.services.ai_engine import AIEngine, call_upstream_ai, sanitize_dashes
 from backend.services.document_parser import MAX_EXTRACTED_CHARS
 from backend.services.heuristic_parser import SKILL_TAXONOMY, filter_skills
 from backend.services.scraper import ScraperService
@@ -489,7 +489,9 @@ class JobRequirementsService:
                 {"id": pid, "text": text} for pid, text in passages.items()
             ]
         }
-        raw_result = ai_engine.extract_job_requirements(passages_payload)
+        raw_result = call_upstream_ai(
+            ai_engine.extract_job_requirements, passages_payload
+        )
         if not isinstance(raw_result, dict) or not isinstance(raw_result.get("items"), list):
             raise ValueError("Requirement extraction result must contain a list field 'items'.")
 

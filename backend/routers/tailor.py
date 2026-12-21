@@ -12,9 +12,10 @@ from backend.models_tailor import (
     TemplateId,
 )
 from backend.routers.auth import get_current_user
+from backend.services.ai_engine import UpstreamAIError
 from backend.services.outreach_v3 import OutreachV3Service
 from backend.services.rate_limiter import RateLimiter
-from backend.services.tailoring import TailoringService
+from backend.services.tailoring import TailoringService, draft_has_bullet
 
 router = APIRouter(prefix="/api/tailor", tags=["tailor"])
 
@@ -70,6 +71,19 @@ def _check_ai_rate_limit(storage: Any, user_id: str) -> None:
         raise HTTPException(
             status_code=429,
             detail="Too many AI operations requested. Please wait before retrying.",
+            headers={"Retry-After": str(int(retry_after))},
+        )
+
+
+def _check_answer_write_rate_limit(storage: Any, user_id: str) -> None:
+    limiter = RateLimiter(storage)
+    allowed, _, retry_after = limiter.check(
+        "user_answer_writes", user_id, limit=60, window_seconds=60
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many application answer requests. Please wait before retrying.",
             headers={"Retry-After": str(int(retry_after))},
         )
 
@@ -181,7 +195,7 @@ def generate_draft_section(
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except Exception as exc:
+        except UpstreamAIError as exc:
             raise HTTPException(
                 status_code=502,
                 detail={
@@ -190,15 +204,19 @@ def generate_draft_section(
                     "model_name": getattr(ai, "model_name", ""),
                 },
             )
+        except Exception:
+            raise HTTPException(status_code=500, detail="Internal server error.")
         return service.get_draft_detail(current_user.id, draft_id)
 
-    if section == "all":
+    try:
         snapshot = storage.vault.get_approved_snapshot(current_user.id)
-        if len(snapshot.facts) < 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Approve at least one fact in your Vault before generating a tailored resume.",
-            )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
+    if len(snapshot.facts) < 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Approve at least one fact in your Vault before generating a tailored resume.",
+        )
 
     succeeded_count = 0
     value_errors: Dict[str, str] = {}
@@ -215,8 +233,10 @@ def generate_draft_section(
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             value_errors[sec] = str(exc)
-        except Exception as exc:
+        except UpstreamAIError as exc:
             ai_errors[sec] = _safe_ai_error_message(exc, ai)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Internal server error.")
 
     if succeeded_count == 0:
         if ai_errors:
@@ -287,8 +307,11 @@ def regenerate_bullet(
     current_user: User = Depends(get_current_user),
 ):
     storage = _get_storage()
-    if storage.tailor.get_draft(current_user.id, draft_id) is None:
+    draft = storage.tailor.get_draft(current_user.id, draft_id)
+    if draft is None:
         raise HTTPException(status_code=404, detail="Tailored draft not found.")
+    if not draft_has_bullet(draft, bullet_id):
+        raise HTTPException(status_code=404, detail=f"Bullet not found: {bullet_id}")
 
     ai = _require_configured_ai_engine(current_user.id)
     _check_ai_rate_limit(storage, current_user.id)
@@ -310,7 +333,7 @@ def regenerate_bullet(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
+    except UpstreamAIError as exc:
         raise HTTPException(
             status_code=502,
             detail={
@@ -319,6 +342,8 @@ def regenerate_bullet(
                 "model_name": getattr(ai, "model_name", ""),
             },
         )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
 
 @router.post("/drafts/{draft_id}/cover-letter", response_model=CoverLetterDraftV3)
@@ -342,7 +367,7 @@ def generate_cover_letter(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
+    except UpstreamAIError as exc:
         raise HTTPException(
             status_code=502,
             detail={
@@ -351,6 +376,8 @@ def generate_cover_letter(
                 "model_name": getattr(ai, "model_name", ""),
             },
         )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
 
 @router.post("/drafts/{draft_id}/answers", response_model=ApplicationAnswer)
@@ -363,10 +390,25 @@ def create_answer(
     if storage.tailor.get_draft(current_user.id, draft_id) is None:
         raise HTTPException(status_code=404, detail="Tailored draft not found.")
 
-    ai = _require_configured_ai_engine(current_user.id)
-    _check_ai_rate_limit(storage, current_user.id)
-
     service = _outreach_service(storage)
+    try:
+        needs_llm = service.requires_llm_for_answer(
+            current_user.id, draft_id, req.question
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
+
+    ai: Any = None
+    if needs_llm:
+        ai = _require_configured_ai_engine(current_user.id)
+        _check_ai_rate_limit(storage, current_user.id)
+    else:
+        _check_answer_write_rate_limit(storage, current_user.id)
+
     try:
         return service.draft_answer(
             current_user.id,
@@ -383,7 +425,7 @@ def create_answer(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
+    except UpstreamAIError as exc:
         raise HTTPException(
             status_code=502,
             detail={
@@ -392,6 +434,8 @@ def create_answer(
                 "model_name": getattr(ai, "model_name", ""),
             },
         )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
 
 @router.get("/drafts/{draft_id}/answers", response_model=List[ApplicationAnswer])

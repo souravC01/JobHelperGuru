@@ -6,7 +6,13 @@ from pydantic import BaseModel, Field
 from backend.models import User
 from backend.models_tailor import JobPosting, RequirementCategory
 from backend.routers.auth import get_current_user
+from backend.services.ai_engine import UpstreamAIError
 from backend.services.document_parser import normalize_safe_http_url
+from backend.services.outbound_http import (
+    OutboundPolicy,
+    SSRFBlockedError,
+    validate_destination_url,
+)
 from backend.services.rate_limiter import RateLimiter
 from backend.services.requirements import (
     JobRequirementsService,
@@ -120,6 +126,19 @@ def create_job(
                 status_code=400,
                 detail="Invalid URL: only http and https URLs are allowed.",
             )
+        try:
+            safe_url, hostname = validate_destination_url(
+                safe_url,
+                OutboundPolicy(is_scraping_request=True),
+                resolve_addresses=False,
+            )
+        except (SSRFBlockedError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".localhost"):
+            raise HTTPException(
+                status_code=400,
+                detail="Localhost URLs are not permitted.",
+            )
         validated_url = safe_url
 
     storage = _get_storage()
@@ -175,10 +194,13 @@ def extract_requirements(
     if posting is None:
         raise HTTPException(status_code=404, detail="Job posting not found.")
 
+    effective_force = bool(force or (body.force if body is not None else False))
+    if posting.requirements and not effective_force:
+        return _posting_with_gap(storage, current_user.id, posting)
+
     ai = _require_configured_ai_engine(current_user.id)
     _check_ai_rate_limit(storage, current_user.id)
 
-    effective_force = bool(force or (body.force if body is not None else False))
     service = JobRequirementsService(storage.jobs, scraper=_get_scraper())
     try:
         updated = service.extract_requirements(
@@ -190,7 +212,7 @@ def extract_requirements(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
+    except UpstreamAIError as exc:
         raise HTTPException(
             status_code=502,
             detail={
@@ -199,6 +221,8 @@ def extract_requirements(
                 "model_name": getattr(ai, "model_name", ""),
             },
         )
+    except Exception:
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
     return _posting_with_gap(storage, current_user.id, updated)
 

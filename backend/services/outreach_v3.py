@@ -14,7 +14,12 @@ from backend.repositories.base import require_user_id
 from backend.repositories.jobs import JobsRepository
 from backend.repositories.tailor import TailorRepository
 from backend.repositories.vault import VaultRepository
-from backend.services.ai_engine import AIEngine, parse_needs_clarification, sanitize_dashes
+from backend.services.ai_engine import (
+    AIEngine,
+    call_upstream_ai,
+    parse_needs_clarification,
+    sanitize_dashes,
+)
 from backend.services.bulletcraft import (
     _ALIAS_TO_CANONICAL,
     _DECIMAL_RE,
@@ -612,7 +617,7 @@ class OutreachV3Service:
             "candidate_context": context,
         }
 
-        raw_output = ai_engine.draft_cover_letter_v3(payload)
+        raw_output = call_upstream_ai(ai_engine.draft_cover_letter_v3, payload)
         if not isinstance(raw_output, dict):
             raise ValueError("Cover letter generation response must be a dictionary.")
 
@@ -672,6 +677,54 @@ class OutreachV3Service:
             unverified_tools=unverified_tools,
         )
 
+    def _classify_answer_route(
+        self,
+        question: str,
+        snapshot: ApprovedVaultSnapshot,
+        evidence_texts: Sequence[str],
+    ) -> Tuple[List[str], bool, bool, str]:
+        missing_facts, matched_work_auth = _detect_missing_personal_facts(
+            question, snapshot, evidence_texts
+        )
+        local_work_auth = _collapse_sanitized(
+            snapshot.contact_profile.work_authorization or ""
+        )
+        is_pure_work_auth = matched_work_auth and _is_pure_work_auth_question(question)
+        return missing_facts, matched_work_auth, is_pure_work_auth, local_work_auth
+
+    def requires_llm_for_answer(
+        self,
+        user_id: str,
+        draft_id: str,
+        question: str,
+    ) -> bool:
+        """Return False when draft_answer will short-circuit locally without calling an LLM."""
+        uid = require_user_id(user_id)
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("Question is required.")
+        clean_question = question.strip()
+        if len(clean_question) > MAX_QUESTION_CHARS:
+            raise ValueError(f"Question must be {MAX_QUESTION_CHARS} characters or fewer.")
+
+        draft = self.tailor_repo.get_draft(uid, draft_id)
+        if draft is None:
+            raise LookupError(f"Tailored draft not found: {draft_id}")
+
+        posting = self.jobs_repo.get_posting(uid, draft.job_posting_id)
+        if posting is None:
+            raise LookupError(f"Job posting not found: {draft.job_posting_id}")
+
+        snapshot = self.vault_repo.get_approved_snapshot(uid)
+        _, evidence_texts, _ = self._build_verified_context(draft, snapshot)
+        missing_facts, _, is_pure_work_auth, local_work_auth = self._classify_answer_route(
+            clean_question, snapshot, evidence_texts
+        )
+        if missing_facts:
+            return False
+        if is_pure_work_auth and local_work_auth:
+            return False
+        return True
+
     def draft_answer(
         self,
         user_id: str,
@@ -681,7 +734,7 @@ class OutreachV3Service:
         word_limit: Optional[int] = None,
         char_limit: Optional[int] = None,
         tone: str = "professional",
-        ai_engine: AIEngine,
+        ai_engine: Optional[AIEngine] = None,
     ) -> ApplicationAnswer:
         uid = require_user_id(user_id)
         if not isinstance(question, str) or not question.strip():
@@ -725,8 +778,8 @@ class OutreachV3Service:
         snapshot = self.vault_repo.get_approved_snapshot(uid)
         context, evidence_texts, valid_fact_ids = self._build_verified_context(draft, snapshot)
 
-        missing_facts, matched_work_auth = _detect_missing_personal_facts(
-            clean_question, snapshot, evidence_texts
+        missing_facts, matched_work_auth, is_pure_work_auth, local_work_auth = (
+            self._classify_answer_route(clean_question, snapshot, evidence_texts)
         )
         if missing_facts:
             return self.tailor_repo.create_answer(
@@ -742,8 +795,6 @@ class OutreachV3Service:
                 draft_revision=draft.draft_revision,
             )
 
-        local_work_auth = _collapse_sanitized(snapshot.contact_profile.work_authorization or "")
-        is_pure_work_auth = matched_work_auth and _is_pure_work_auth_question(clean_question)
         if is_pure_work_auth and local_work_auth:
             local_answer = (
                 local_work_auth
@@ -768,6 +819,9 @@ class OutreachV3Service:
                 "Approve at least one fact in your Vault or confirm a draft bullet before drafting application answers."
             )
 
+        if ai_engine is None:
+            raise RuntimeError("AI provider API key is required for application Q&A drafting.")
+
         is_hybrid_work_auth = matched_work_auth and bool(local_work_auth) and not is_pure_work_auth
         llm_constraints = dict(constraints)
         unknown_personal_facts = [
@@ -791,7 +845,7 @@ class OutreachV3Service:
             "unknown_personal_facts": unknown_personal_facts,
         }
 
-        raw_output = ai_engine.draft_application_answer(payload)
+        raw_output = call_upstream_ai(ai_engine.draft_application_answer, payload)
         if not isinstance(raw_output, dict):
             raise ValueError("Application answer response must be a dictionary.")
 

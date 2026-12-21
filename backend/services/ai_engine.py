@@ -23,6 +23,24 @@ from backend.services.heuristic_parser import (
 from backend.services.skill_matching import contains_skill
 
 
+class UpstreamAIError(RuntimeError):
+    """Raised when an upstream AI provider invocation fails."""
+
+
+def call_upstream_ai(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke an AI engine method and wrap upstream provider failures as UpstreamAIError."""
+    try:
+        return fn(*args, **kwargs)
+    except (UpstreamAIError, ValueError):
+        raise
+    except RuntimeError as exc:
+        if "ai provider api key is required" in str(exc).lower():
+            raise
+        raise UpstreamAIError(str(exc)) from exc
+    except Exception as exc:
+        raise UpstreamAIError(str(exc)) from exc
+
+
 def extract_json_from_llm_response(text: str) -> Any:
     """Robustly extracts JSON from an LLM response, stripping reasoning tags (<think>...</think>) and code fences."""
     if not text or not str(text).strip():

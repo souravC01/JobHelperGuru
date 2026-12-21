@@ -26,7 +26,7 @@ from backend.repositories.base import require_user_id
 from backend.repositories.jobs import JobsRepository
 from backend.repositories.tailor import VALID_SECTION_NAMES, TailorRepository
 from backend.repositories.vault import VaultRepository
-from backend.services.ai_engine import AIEngine, sanitize_dashes
+from backend.services.ai_engine import AIEngine, call_upstream_ai, sanitize_dashes
 from backend.services.bulletcraft import (
     _ALIAS_TO_CANONICAL,
     _EVIDENCE_IMPLIES,
@@ -246,6 +246,11 @@ def _locate_bullet(
                 if bullet.id == bullet_id:
                     return section_name, entry, idx, bullet
     return None
+
+
+def draft_has_bullet(draft: TailoredDraft, bullet_id: str) -> bool:
+    """Return True if bullet_id exists in any entry of draft.sections."""
+    return _locate_bullet(draft.sections, bullet_id) is not None
 
 
 class TailoringService:
@@ -627,7 +632,7 @@ class TailoringService:
         payload = self._build_non_pii_section_payload(section, posting, snapshot, budget)
 
         try:
-            raw_output = ai_engine.draft_resume_section(payload)
+            raw_output = call_upstream_ai(ai_engine.draft_resume_section, payload)
             if not isinstance(raw_output, dict):
                 raise ValueError("AI section drafting response must be a dictionary.")
 
@@ -940,7 +945,7 @@ class TailoringService:
             ],
         }
 
-        rewritten = ai_engine.rewrite_single_bullet(payload)
+        rewritten = call_upstream_ai(ai_engine.rewrite_single_bullet, payload)
         if not isinstance(rewritten, dict):
             raise ValueError("Bullet rewrite response must be a dictionary.")
 
