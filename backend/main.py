@@ -1,10 +1,11 @@
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 from fastapi import FastAPI, HTTPException, Response, Depends, UploadFile, File, Form, Request
 from fastapi.responses import RedirectResponse, FileResponse
@@ -130,7 +131,13 @@ class LimitBodySizeMiddleware:
                 raise
 
 
-app = FastAPI(title="JobHelperGuru API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    load_config()
+    yield
+
+
+app = FastAPI(title="JobHelperGuru API", version="1.0.0", lifespan=lifespan)
 app.include_router(auth_router)
 
 # Body size limit middleware

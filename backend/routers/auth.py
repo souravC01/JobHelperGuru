@@ -531,6 +531,13 @@ def google_auth(req: GoogleAuthRequest, request: Request):
     return AuthResponse(token=access_token, user=user, is_new_user=True)
 
 
+@router.post("/logout")
+def logout(current_user: User = Depends(get_current_user)):
+    storage = get_storage()
+    storage.increment_user_session_version(current_user.id)
+    return {"success": True}
+
+
 @router.get("/me", response_model=User)
 def me(current_user: User = Depends(get_current_user)):
     return current_user
