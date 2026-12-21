@@ -500,6 +500,9 @@ def test_ai_engine_extract_vault_facts_contract(monkeypatch):
     assert recorded_kwargs[0]["max_tokens"] == 2000
     assert recorded_kwargs[0]["response_format"] == {"type": "json_object"}
     assert "response_format" not in recorded_kwargs[1]
+    system_prompt = recorded_kwargs[0]["messages"][0]["content"]
+    assert "exact characters" in system_prompt
+    assert "normalized metadata" in system_prompt
 
 
 def test_ingest_batch_existing_entry_id_case_sensitivity_and_single_line_header(tmp_path):
@@ -608,3 +611,287 @@ def test_ingest_batch_existing_entry_id_case_sensitivity_and_single_line_header(
         assert len(view.entries[0].facts) == 2
     finally:
         storage.close()
+
+
+def test_heading_styled_name_and_header_pii_fully_stripped_from_llm_payload(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        # 1. Real DOCX with Heading 1 candidate name + separate-line PII + mixed header + mailto:
+        doc = docx.Document()
+        doc.add_heading("Alice Smith", level=1)
+        doc.add_paragraph("Austin, TX")
+        doc.add_paragraph("https://alice.dev")
+        doc.add_paragraph(
+            "mailto:alice.smith@example.com | (415) 555-0199 | "
+            "https://linkedin.com/in/alicesmith | https://github.com/alicesmith"
+        )
+        doc.add_paragraph(
+            "Alice Smith | Austin, TX | https://alice.dev | "
+            "mailto:alice.smith@example.com | Backend Engineer"
+        )
+        doc.add_heading("Experience", level=1)
+        doc.add_paragraph("Software Engineer | Acme Corp | 2023 - 2025")
+        bio = io.BytesIO()
+        doc.save(bio)
+        docx_blocks = extract_structured_blocks(bio.getvalue(), "heading_name.docx")
+
+        # 2. Markdown resume with # Name + separate-line PII + mixed header + mailto:
+        md_bytes = (
+            "# Alice Smith\n"
+            "Austin, TX\n"
+            "https://alice.dev\n"
+            "mailto:alice.smith@example.com | (415) 555-0199 | "
+            "https://linkedin.com/in/alicesmith | https://github.com/alicesmith\n"
+            "# Alice Smith | Austin, TX | alice.dev | mailto:alice.smith@example.com | Backend Engineer\n"
+            "# Experience\n"
+            "Software Engineer | Acme Corp | 2023 - 2025\n"
+        ).encode("utf-8")
+        md_blocks = extract_structured_blocks(md_bytes, "heading_name.md")
+
+        service = VaultIngestService(repo)
+        forbidden = [
+            "alice smith",
+            "alice.smith@example.com",
+            "555-0199",
+            "austin, tx",
+            "linkedin.com",
+            "github.com",
+            "alice.dev",
+            "mailto:",
+        ]
+
+        for label, blocks in [("docx", docx_blocks), ("md", md_blocks)]:
+            profile = extract_contact_profile(blocks)
+            assert profile.full_name == "Alice Smith", label
+            assert profile.email == "alice.smith@example.com", label
+            assert "415" in profile.phone and "0199" in profile.phone, label
+            assert profile.location == "Austin, TX", label
+            assert profile.linkedin_url == "https://linkedin.com/in/alicesmith", label
+            assert profile.github_url == "https://github.com/alicesmith", label
+            assert profile.portfolio_url == "https://alice.dev", label
+
+            source = repo.create_source(user_id, f"resume.{label}")
+            captured = []
+
+            class CaptureAI:
+                def extract_vault_facts(self, payload):
+                    captured.append(payload)
+                    return {"entries": [], "claims": []}
+
+            service.ingest_next_batch(user_id, source.id, blocks, CaptureAI())
+            assert len(captured) == 1
+            serialized = json.dumps(captured[0])
+            serialized_lower = serialized.lower()
+            for token in forbidden:
+                assert token not in serialized_lower, f"{label} leaked {token!r} in {serialized}"
+            assert "Backend Engineer" in serialized, label
+            assert "Experience" in serialized, label
+            assert "Software Engineer | Acme Corp" in serialized, label
+    finally:
+        storage.close()
+
+
+def test_heading_block_indices_rejects_stripped_and_non_adjacent_blocks(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        blocks = [
+            BlockRef(index=0, text="Alice Smith"),
+            BlockRef(
+                index=1,
+                text="alice@example.com | https://github.com/alice",
+                links=[BlockLink(text="GitHub", url="https://github.com/alice")],
+            ),
+            BlockRef(index=2, text="Projects", is_heading=True),
+            BlockRef(index=3, text="AlphaTool - CLI helper"),
+            BlockRef(index=4, text="Built fast log parser in Rust"),
+            BlockRef(index=5, text="BetaService - API Gateway"),
+            BlockRef(index=6, text="Handled 5k req/s in Go"),
+            BlockRef(index=7, text="GammaApp - Web dashboard"),
+            BlockRef(index=8, text="Built analytics UI in React"),
+        ]
+        source = repo.create_source(user_id, "hijack.txt")
+        service = VaultIngestService(repo)
+
+        class PoisonedAI:
+            def extract_vault_facts(self, payload):
+                return {
+                    "entries": [
+                        # Cites stripped name block [0]
+                        {
+                            "kind": "project",
+                            "title": "Alice Smith",
+                            "heading_block_indices": [0],
+                        },
+                        # Cites stripped contact block [1] with personal GitHub link
+                        {
+                            "kind": "project",
+                            "title": "alice",
+                            "heading_block_indices": [1],
+                        },
+                        # Mixes stripped contact block [1] with real project block [3]
+                        {
+                            "kind": "project",
+                            "title": "AlphaTool",
+                            "heading_block_indices": [1, 3],
+                        },
+                        # Mixes stripped contact block [1] with distant/missing block [42]
+                        {
+                            "kind": "project",
+                            "title": "AlphaTool",
+                            "heading_block_indices": [1, 42],
+                        },
+                        # Both sanitized, but non-adjacent (7 - 3 = 4 > 2)
+                        {
+                            "kind": "project",
+                            "title": "AlphaTool",
+                            "heading_block_indices": [3, 7],
+                        },
+                    ],
+                    "claims": [
+                        {
+                            "entry_ref_index": 2,
+                            "kind": "bullet",
+                            "value_text": "Built fast log parser in Rust",
+                            "block_index": 4,
+                            "quote_text": "Built fast log parser in Rust",
+                        }
+                    ],
+                }
+
+        res = service.ingest_next_batch(user_id, source.id, blocks, PoisonedAI())
+        assert res["entries_created"] == 0
+        assert res["claims_imported"] == 0
+        assert res["omitted_claims"] == 1
+        assert repo.list_entries(user_id) == []
+
+        # Cross-batch adjacent sanitized blocks for a 2-line header still work
+        boundary_blocks = [
+            BlockRef(index=i, text=f"Experience line {i}: Shipped feature {i}")
+            for i in range(MAX_BATCH_BLOCKS - 1)
+        ] + [
+            BlockRef(index=MAX_BATCH_BLOCKS - 1, text="Senior Engineer"),
+            BlockRef(index=MAX_BATCH_BLOCKS, text="Orbit Systems | 2024 - 2025"),
+            BlockRef(index=MAX_BATCH_BLOCKS + 1, text="Scaled ingestion pipeline by 4x"),
+        ]
+        source2 = repo.create_source(user_id, "boundary.txt")
+
+        class BoundaryAI:
+            def __init__(self):
+                self.calls = 0
+
+            def extract_vault_facts(self, payload):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"entries": [], "claims": []}
+                return {
+                    "entries": [
+                        {
+                            "kind": "work",
+                            "title": "Senior Engineer",
+                            "organization": "Orbit Systems",
+                            "start_date": "2024",
+                            "end_date": "2025",
+                            "heading_block_indices": [MAX_BATCH_BLOCKS - 1, MAX_BATCH_BLOCKS],
+                        }
+                    ],
+                    "claims": [
+                        {
+                            "entry_ref_index": 0,
+                            "kind": "metric",
+                            "value_text": "Scaled ingestion pipeline by 4x",
+                            "block_index": MAX_BATCH_BLOCKS + 1,
+                            "quote_text": "Scaled ingestion pipeline by 4x",
+                        }
+                    ],
+                }
+
+        bai = BoundaryAI()
+        service.ingest_next_batch(user_id, source2.id, boundary_blocks, bai)
+        res2 = service.ingest_next_batch(user_id, source2.id, boundary_blocks, bai)
+        assert res2["entries_created"] == 1
+        assert res2["claims_imported"] == 1
+        created = repo.list_entries(user_id)[0]
+        assert created.title == "Senior Engineer"
+        assert created.organization == "Orbit Systems"
+    finally:
+        storage.close()
+
+
+def test_extract_structured_blocks_dedupes_mc_alternate_content_and_reads_nested_tables():
+    from lxml import etree
+
+    mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    def make_txbx(text: str):
+        txbx = OxmlElement("w:txbxContent")
+        p = OxmlElement("w:p")
+        r = OxmlElement("w:r")
+        t = OxmlElement("w:t")
+        t.text = text
+        r.append(t)
+        p.append(r)
+        txbx.append(p)
+        return txbx
+
+    doc = docx.Document()
+
+    # 1. mc:AlternateContent with BOTH mc:Choice and mc:Fallback -> only Choice emits
+    p_alt = doc.add_paragraph()
+    alt = etree.Element(f"{{{mc_ns}}}AlternateContent")
+    choice = etree.SubElement(alt, f"{{{mc_ns}}}Choice")
+    choice.set("Requires", "wps")
+    choice.append(make_txbx("Sidebar Award: Dean List"))
+    fallback = etree.SubElement(alt, f"{{{mc_ns}}}Fallback")
+    fallback.append(make_txbx("Sidebar Award: Dean List"))
+    p_alt._p.append(alt)
+
+    # 2. mc:AlternateContent with ONLY mc:Fallback -> Fallback emits
+    p_fb = doc.add_paragraph()
+    alt_fb = etree.Element(f"{{{mc_ns}}}AlternateContent")
+    fallback_only = etree.SubElement(alt_fb, f"{{{mc_ns}}}Fallback")
+    fallback_only.append(make_txbx("Fallback Only Skill: SQL"))
+    p_fb._p.append(alt_fb)
+
+    # 3. Outer table containing a nested <w:tbl> AND a nested <w:sdt> wrapping another <w:tbl>
+    outer = doc.add_table(rows=1, cols=2)
+    outer.cell(0, 0).text = "Technical Matrix"
+    right_cell = outer.cell(0, 1)
+    right_cell.paragraphs[0].text = "Overview"
+
+    nested_tbl = etree.SubElement(right_cell._tc, f"{{{w_ns}}}tbl")
+    tr = etree.SubElement(nested_tbl, f"{{{w_ns}}}tr")
+    for col_text in ("Languages", "Python, Go"):
+        tc = etree.SubElement(tr, f"{{{w_ns}}}tc")
+        p = etree.SubElement(tc, f"{{{w_ns}}}p")
+        r = etree.SubElement(p, f"{{{w_ns}}}r")
+        t = etree.SubElement(r, f"{{{w_ns}}}t")
+        t.text = col_text
+
+    sdt = etree.SubElement(right_cell._tc, f"{{{w_ns}}}sdt")
+    sdt_content = etree.SubElement(sdt, f"{{{w_ns}}}sdtContent")
+    sdt_tbl = etree.SubElement(sdt_content, f"{{{w_ns}}}tbl")
+    sdt_tr = etree.SubElement(sdt_tbl, f"{{{w_ns}}}tr")
+    sdt_tc = etree.SubElement(sdt_tr, f"{{{w_ns}}}tc")
+    sdt_p = etree.SubElement(sdt_tc, f"{{{w_ns}}}p")
+    sdt_r = etree.SubElement(sdt_p, f"{{{w_ns}}}r")
+    sdt_t = etree.SubElement(sdt_r, f"{{{w_ns}}}t")
+    sdt_t.text = "Nested SDT Table Value"
+
+    # Hyperlink inside a trailing paragraph of the cell
+    after_p = right_cell.add_paragraph("Docs ")
+    _add_hyperlink(after_p, "NestedDocs", "https://docs.alice.dev/nested")
+
+    bio = io.BytesIO()
+    doc.save(bio)
+
+    blocks = extract_structured_blocks(bio.getvalue(), "complex.docx")
+    texts = [b.text for b in blocks]
+
+    assert sum(1 for t in texts if t == "Sidebar Award: Dean List") == 1
+    assert sum(1 for t in texts if t == "Fallback Only Skill: SQL") == 1
+    assert any("Technical Matrix" in t and "Overview" in t and "Docs NestedDocs" in t for t in texts)
+    assert any("Languages | Python, Go" == t for t in texts)
+    assert any("Nested SDT Table Value" == t for t in texts)
+    all_urls = [link.url for b in blocks for link in b.links]
+    assert "https://docs.alice.dev/nested" in all_urls

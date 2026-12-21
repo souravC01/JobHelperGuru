@@ -872,13 +872,16 @@ Return strict JSON:
                 "- Never invent, infer, or embellish facts, metrics, skills, dates, titles, or URLs.\n"
                 "- Do NOT include raw http:// or https:// URLs in value_text.\n"
                 "- For every claim, block_index must match an exact index from the provided blocks, "
-                "and quote_text must be copied verbatim from that block.\n"
-                "- value_text must appear verbatim (case-insensitive) inside quote_text or the cited block.\n"
+                "and quote_text must be copied verbatim with exact characters from that block "
+                "(including any dashes or punctuation present in the source).\n"
+                "- value_text must appear verbatim (case-insensitive) inside quote_text or the cited block "
+                "without altering characters from the source.\n"
                 "- For two-line headers (role title on one block, company/dates on the next block), "
                 "include both block indices in heading_block_indices.\n"
                 "- If a claim continues an entry listed in existing_entries, set entry_ref_index to null "
                 "and existing_entry_id to that entry's id.\n"
-                "- Do not use unicode em-dashes or en-dashes."
+                "- Do not introduce unicode em-dashes or en-dashes in normalized metadata fields; "
+                "only preserve them inside verbatim quote_text/value_text when present in the source block."
             )
             request_kwargs: Dict[str, Any] = {
                 "model": self.model_name,

@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 from backend.models_vault import VaultContactProfile, VaultEntryCreate, VaultEntryUpdate
 from backend.repositories.vault import VALID_ENTRY_KINDS, VALID_FACT_KINDS, VaultRepository
 from backend.services.ai_engine import AIEngine
-from backend.services.document_parser import BlockRef, normalize_safe_http_url
+from backend.services.document_parser import BlockRef, _is_heading_text, normalize_safe_http_url
 
 MAX_BATCH_BLOCKS = 8
 MAX_BATCH_CHARS = 3000
@@ -24,7 +24,7 @@ _GITHUB_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_SCHEME_RE = re.compile(r"(?:https?://|javascript:)", re.IGNORECASE)
-_MAILTO_RE = re.compile(r"mailto:\S+", re.IGNORECASE)
+_MAILTO_RE = re.compile(r"mailto:[^\s<>()\[\],;|]+", re.IGNORECASE)
 _LOCATION_RE = re.compile(
     r"^[A-Z][a-zA-Z .'-]+,\s*(?:[A-Z]{2}(?:\s+\d{5})?|[A-Z][a-zA-Z ]{2,20})"
     r"(?:\s*,\s*[A-Z][a-zA-Z ]{2,20})?$"
@@ -33,7 +33,7 @@ _CONTACT_LABEL_RE = re.compile(
     r"\b(?:e-?mail|phone|tel|telephone|mobile|cell|linkedin|github|portfolio|website|web|url)\s*:\s*",
     re.IGNORECASE,
 )
-_SEPARATORS_RE = re.compile(r"[|\u2022\u00b7,;:/()\[\]\s\-_.]+")
+_SEPARATORS_RE = re.compile(r"[|\u2022\u00b7,;:/()\[\]\s\-_.#]+")
 _NON_NAME_WORDS = frozenset({
     "resume",
     "cv",
@@ -150,7 +150,7 @@ def _iter_block_urls(block: BlockRef) -> List[str]:
 def _header_zone_end(blocks: Sequence[BlockRef]) -> int:
     limit = min(len(blocks), 6)
     for idx in range(limit):
-        if blocks[idx].is_heading:
+        if _is_heading_text(blocks[idx].text):
             return idx
     return limit
 
@@ -208,13 +208,53 @@ def _line_has_contact_pii(text: str) -> bool:
 
 
 def _strip_inline_pii(text: str) -> str:
-    cleaned = _EMAIL_RE.sub(" ", text or "")
-    cleaned = _MAILTO_RE.sub(" ", cleaned)
+    cleaned = _MAILTO_RE.sub(" ", text or "")
+    cleaned = _EMAIL_RE.sub(" ", cleaned)
     cleaned = _LINKEDIN_TEXT_RE.sub(" ", cleaned)
     cleaned = _GITHUB_TEXT_RE.sub(" ", cleaned)
     cleaned = _PHONE_RE.sub(_redact_phone_match, cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     return cleaned
+
+
+def _strip_header_profile_fields(text: str, profile: VaultContactProfile) -> tuple[str, bool]:
+    cleaned = text
+    redacted = False
+
+    def _sub_pattern(pattern: str) -> None:
+        nonlocal cleaned, redacted
+        updated, count = re.subn(pattern, " ", cleaned, flags=re.IGNORECASE)
+        if count:
+            cleaned = updated
+            redacted = True
+
+    if profile.portfolio_url:
+        trimmed_url = profile.portfolio_url.rstrip("/")
+        _sub_pattern(re.escape(trimmed_url) + r"/?")
+        try:
+            parsed = urlsplit(profile.portfolio_url)
+            bare = (parsed.netloc + parsed.path).rstrip("/")
+            if bare and len(bare) >= 4:
+                bare_no_www = re.sub(r"^www\.", "", bare, flags=re.IGNORECASE)
+                _sub_pattern(
+                    r"(?<![A-Za-z0-9.-])(?:www\.)?"
+                    + re.escape(bare_no_www)
+                    + r"/?(?![A-Za-z0-9.-])"
+                )
+        except Exception:
+            pass
+
+    if profile.location:
+        _sub_pattern(r"(?<!\w)" + re.escape(profile.location) + r"(?!\w)")
+
+    if profile.full_name:
+        _sub_pattern(r"(?<!\w)" + re.escape(profile.full_name) + r"(?!\w)")
+
+    if redacted:
+        cleaned = re.sub(r"^\s*#+\s*", "", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+
+    return cleaned, redacted
 
 
 def extract_contact_profile(blocks: List[BlockRef]) -> VaultContactProfile:
@@ -232,9 +272,10 @@ def extract_contact_profile(blocks: List[BlockRef]) -> VaultContactProfile:
 
     # 1. Name from top header blocks
     for block in header_blocks[:3]:
-        if block.is_heading:
+        if _is_heading_text(block.text):
             break
-        first_seg = re.split(r"[|\u2022\u00b7\t]", block.text, maxsplit=1)[0]
+        normalized_line = re.sub(r"^#+\s*", "", block.text.strip())
+        first_seg = re.split(r"[|\u2022\u00b7\t]", normalized_line, maxsplit=1)[0]
         if _looks_like_name(first_seg):
             full_name = _normalize_ws(first_seg)
             break
@@ -293,53 +334,44 @@ def extract_contact_profile(blocks: List[BlockRef]) -> VaultContactProfile:
 
 
 def strip_contact_blocks(blocks: List[BlockRef]) -> List[BlockRef]:
-    """Remove pure contact lines and redact inline email/phone/LinkedIn/GitHub URLs."""
+    """Remove pure contact lines and redact inline/header contact PII before LLM calls."""
     header_end = _header_zone_end(blocks)
     profile = extract_contact_profile(blocks)
-    header_has_contact_pii = any(_line_has_contact_pii(b.text) for b in blocks[:header_end])
 
     sanitized: List[BlockRef] = []
     for pos, block in enumerate(blocks):
         in_header = pos < header_end
         had_pii = _line_has_contact_pii(block.text)
+        redacted = had_pii
         cleaned = _strip_inline_pii(block.text)
 
-        # Remove top pure name line when the header zone actually contains contact info.
-        if (
-            in_header
-            and header_has_contact_pii
-            and profile.full_name
-            and _normalize_ci(cleaned) == _normalize_ci(profile.full_name)
-        ):
-            continue
+        if in_header:
+            cleaned, header_redacted = _strip_header_profile_fields(cleaned, profile)
+            redacted = redacted or header_redacted
 
         remainder = _CONTACT_LABEL_RE.sub(" ", cleaned)
-        if in_header and had_pii:
-            if profile.location:
-                remainder = re.sub(re.escape(profile.location), " ", remainder, flags=re.IGNORECASE)
-            if profile.portfolio_url:
-                remainder = re.sub(
-                    re.escape(profile.portfolio_url), " ", remainder, flags=re.IGNORECASE
-                )
-            if profile.full_name:
-                remainder = re.sub(
-                    re.escape(profile.full_name), " ", remainder, flags=re.IGNORECASE
-                )
         remainder_alnum = _SEPARATORS_RE.sub("", remainder)
         if not remainder_alnum:
             continue
 
-        # Also strip trailing/leading dangling separators caused by inline redaction.
-        if had_pii:
+        # Also strip dangling/repeated separators caused by inline or header redaction.
+        if redacted:
+            cleaned = re.sub(r"(?:\s*[|\u2022\u00b7,;:]+\s*){2,}", " | ", cleaned)
             cleaned = re.sub(r"^\s*[|\u2022\u00b7,;:]+\s*", "", cleaned)
             cleaned = re.sub(r"\s*[|\u2022\u00b7,;:]+\s*$", "", cleaned)
             cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
 
+        portfolio_key = (
+            profile.portfolio_url.rstrip("/").lower()
+            if in_header and profile.portfolio_url
+            else ""
+        )
         safe_links = [
             link
             for link in block.links
             if not _host_matches(link.url, "linkedin.com")
             and not _host_matches(link.url, "github.com")
+            and (not portfolio_key or link.url.strip().rstrip("/").lower() != portfolio_key)
         ]
         sanitized.append(
             BlockRef(
@@ -376,11 +408,19 @@ def partition_blocks(blocks: List[BlockRef]) -> List[List[BlockRef]]:
     return batches
 
 
-def _extract_project_link(heading_blocks: Sequence[BlockRef]) -> str:
+def _extract_project_link(
+    heading_blocks: Sequence[BlockRef],
+    blocked_urls: Optional[set] = None,
+) -> str:
+    blocked = blocked_urls or set()
     for block in heading_blocks:
         for link in block.links:
             safe = normalize_safe_http_url(link.url)
-            if safe and not _host_matches(safe, "linkedin.com"):
+            if (
+                safe
+                and not _host_matches(safe, "linkedin.com")
+                and safe.rstrip("/").lower() not in blocked
+            ):
                 return safe
     return ""
 
@@ -403,7 +443,14 @@ class VaultIngestService:
             raise ValueError(f"Vault source not found: {source_id}")
 
         blocks_by_index: Dict[int, BlockRef] = {block.index: block for block in blocks}
+        profile = extract_contact_profile(blocks)
+        personal_urls = {
+            url.rstrip("/").lower()
+            for url in (profile.linkedin_url, profile.github_url, profile.portfolio_url)
+            if url
+        }
         sanitized_blocks = strip_contact_blocks(blocks)
+        sanitized_by_index: Dict[int, BlockRef] = {block.index: block for block in sanitized_blocks}
         batches = partition_blocks(sanitized_blocks)
         total_batches = len(batches)
 
@@ -446,6 +493,11 @@ class VaultIngestService:
 
         current_batch = batches[batch_idx]
         batch_by_index: Dict[int, BlockRef] = {block.index: block for block in current_batch}
+        allowed_heading_indices = set(batch_by_index.keys())
+        if batch_idx > 0 and batches[batch_idx - 1]:
+            allowed_heading_indices.add(batches[batch_idx - 1][-1].index)
+        if batch_idx + 1 < total_batches and batches[batch_idx + 1]:
+            allowed_heading_indices.add(batches[batch_idx + 1][0].index)
         existing_entries = self.vault_repo.list_entries(user_id)
         existing_entry_ids = {entry.id for entry in existing_entries}
         existing_by_key = {
@@ -536,33 +588,53 @@ class VaultIngestService:
                 end_date = ""
 
             raw_indices = raw_entry.get("heading_block_indices")
-            if not isinstance(raw_indices, list):
+            if not isinstance(raw_indices, list) or not raw_indices:
                 created_entry_ids.append(None)
                 continue
-            valid_indices = [
-                idx
+            if any(
+                not isinstance(idx, int)
+                or isinstance(idx, bool)
+                or idx not in allowed_heading_indices
+                or idx not in sanitized_by_index
                 for idx in raw_indices
-                if isinstance(idx, int) and not isinstance(idx, bool) and idx in blocks_by_index
-            ]
-            if not valid_indices:
+            ):
+                created_entry_ids.append(None)
+                continue
+            unique_sorted_indices = sorted(set(raw_indices))
+            if not any(idx in batch_by_index for idx in unique_sorted_indices):
+                created_entry_ids.append(None)
+                continue
+            if max(unique_sorted_indices) - min(unique_sorted_indices) > 2:
                 created_entry_ids.append(None)
                 continue
 
-            heading_blocks = [blocks_by_index[idx] for idx in valid_indices]
-            combined_heading_ci = _normalize_ci(" ".join(b.text for b in heading_blocks))
+            heading_sanitized_blocks = [sanitized_by_index[idx] for idx in unique_sorted_indices]
+            combined_heading_ci = _normalize_ci(" ".join(b.text for b in heading_sanitized_blocks))
             if _normalize_ci(title) not in combined_heading_ci:
                 created_entry_ids.append(None)
                 continue
 
             if organization and _normalize_ci(organization) not in combined_heading_ci:
-                next_idx = max(valid_indices) + 1
-                next_block = blocks_by_index.get(next_idx)
-                if next_block is not None and _normalize_ci(organization) in _normalize_ci(next_block.text):
-                    heading_blocks.append(next_block)
+                next_idx = max(unique_sorted_indices) + 1
+                next_sanitized = sanitized_by_index.get(next_idx)
+                if (
+                    next_idx in allowed_heading_indices
+                    and next_idx - min(unique_sorted_indices) <= 2
+                    and next_sanitized is not None
+                    and _normalize_ci(organization) in _normalize_ci(next_sanitized.text)
+                ):
+                    unique_sorted_indices.append(next_idx)
                 else:
                     organization = ""
 
-            project_url = _extract_project_link(heading_blocks) if kind == "project" else ""
+            heading_link_blocks = [
+                blocks_by_index[idx] for idx in unique_sorted_indices if idx in blocks_by_index
+            ]
+            project_url = (
+                _extract_project_link(heading_link_blocks, blocked_urls=personal_urls)
+                if kind == "project"
+                else ""
+            )
             reuse_key = (
                 kind,
                 _normalize_ci(title),

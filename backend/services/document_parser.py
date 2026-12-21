@@ -12,6 +12,7 @@ MAX_DOCX_DECOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _HEADING_TITLES = frozenset({
     "summary",
     "objective",
@@ -72,7 +73,7 @@ def normalize_safe_http_url(raw_url: Optional[str]) -> Optional[str]:
 
 
 def _is_heading_text(text: str) -> bool:
-    cleaned = text.strip().rstrip(":").lower()
+    cleaned = re.sub(r"^#+\s*", "", text.strip()).rstrip(":").strip().lower()
     return cleaned in _HEADING_TITLES
 
 
@@ -144,11 +145,22 @@ def _collect_element_text_and_links(
     txbx_tag = f"{{{_W_NS}}}txbxContent"
     del_tag = f"{{{_W_NS}}}del"
     p_tag = f"{{{_W_NS}}}p"
+    mc_alt_tag = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice_tag = f"{{{_MC_NS}}}Choice"
+    mc_fallback_tag = f"{{{_MC_NS}}}Fallback"
     r_id_attr = f"{{{_R_NS}}}id"
 
     for child in element:
         tag = child.tag
         if tag == del_tag:
+            continue
+        if tag == mc_alt_tag:
+            choice = child.find(mc_choice_tag)
+            branch = choice if choice is not None else child.find(mc_fallback_tag)
+            if branch is not None:
+                _collect_element_text_and_links(
+                    branch, rels, parts, links, seen_links, txbx_paragraphs
+                )
             continue
         if tag == txbx_tag:
             for inner_p in child.findall(f".//{p_tag}"):
@@ -244,6 +256,9 @@ def _extract_docx_blocks(file_bytes: bytes, ext: str) -> List[BlockRef]:
     tbl_tag = f"{{{_W_NS}}}tbl"
     sdt_tag = f"{{{_W_NS}}}sdt"
     sdt_content_tag = f"{{{_W_NS}}}sdtContent"
+    mc_alt_tag = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice_tag = f"{{{_MC_NS}}}Choice"
+    mc_fallback_tag = f"{{{_MC_NS}}}Fallback"
 
     blocks: List[BlockRef] = []
     total_chars = 0
@@ -279,27 +294,47 @@ def _extract_docx_blocks(file_bytes: bytes, ext: str) -> List[BlockRef]:
             row_links: List[BlockLink] = []
             seen_links: set = set()
             seen_tcs: set = set()
-            txbx_queue: List = []
+            deferred_items: List[Tuple[str, object]] = []
             for cell in row.cells:
                 tc_id = id(cell._tc)
                 if tc_id in seen_tcs:
                     continue
                 seen_tcs.add(tc_id)
                 cell_lines: List[str] = []
-                for p in cell.paragraphs:
-                    para_lines, txbx_paragraphs = _extract_docx_paragraph_lines(p._p, rels)
-                    txbx_queue.extend(txbx_paragraphs)
-                    for line_text, line_links in para_lines:
-                        cell_lines.append(line_text)
-                        for link in line_links:
-                            _append_unique_link(row_links, seen_links, link.text, link.url)
+
+                def walk_cell(container) -> None:
+                    for child in container:
+                        if child.tag == p_tag:
+                            para_lines, txbx_paragraphs = _extract_docx_paragraph_lines(child, rels)
+                            for inner_p in txbx_paragraphs:
+                                deferred_items.append(("p", inner_p))
+                            for line_text, line_links in para_lines:
+                                cell_lines.append(line_text)
+                                for link in line_links:
+                                    _append_unique_link(row_links, seen_links, link.text, link.url)
+                        elif child.tag == tbl_tag:
+                            deferred_items.append(("tbl", child))
+                        elif child.tag == sdt_tag:
+                            sdt_content = child.find(sdt_content_tag)
+                            if sdt_content is not None:
+                                walk_cell(sdt_content)
+                        elif child.tag == mc_alt_tag:
+                            choice = child.find(mc_choice_tag)
+                            branch = choice if choice is not None else child.find(mc_fallback_tag)
+                            if branch is not None:
+                                walk_cell(branch)
+
+                walk_cell(cell._tc)
                 joined_cell = " ".join(cell_lines).strip()
                 if joined_cell:
                     cell_texts.append(joined_cell)
             if cell_texts:
                 emit_block(" | ".join(cell_texts), row_links, is_heading=False)
-            for inner_p in txbx_queue:
-                handle_paragraph(inner_p)
+            for item_kind, item_elem in deferred_items:
+                if item_kind == "tbl":
+                    handle_table(item_elem)
+                else:
+                    handle_paragraph(item_elem)
 
     def walk_container(container) -> None:
         for child in container:
@@ -311,6 +346,11 @@ def _extract_docx_blocks(file_bytes: bytes, ext: str) -> List[BlockRef]:
                 sdt_content = child.find(sdt_content_tag)
                 if sdt_content is not None:
                     walk_container(sdt_content)
+            elif child.tag == mc_alt_tag:
+                choice = child.find(mc_choice_tag)
+                branch = choice if choice is not None else child.find(mc_fallback_tag)
+                if branch is not None:
+                    walk_container(branch)
 
     walk_container(doc.element.body)
     return blocks
