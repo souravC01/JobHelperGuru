@@ -485,3 +485,224 @@ def test_ai_engine_run_vault_assistant_contract(monkeypatch):
     system_prompt = recorded_kwargs[0]["messages"][0]["content"]
     assert "user_quote" in system_prompt
     assert "needs_clarification" in system_prompt
+
+
+def test_assistant_rejects_trivial_quotes_fabricated_metrics_and_ungrounded_urls(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        work_entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(kind="work", title="Backend Engineer", organization="Acme"),
+        )
+        existing_fact = repo.create_manual_fact(
+            user_id,
+            VaultFactCreate(
+                entry_id=work_entry.id,
+                kind="bullet",
+                value_text="Reduced latency by 20% in Python",
+            ),
+        )
+        initial_hash = repo.get_vault_view(user_id).vault_hash
+
+        class PoisonedAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Attempted updates.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        # Trivial 1-char quote "a"
+                        {
+                            "action": "add_fact",
+                            "entry_id": work_entry.id,
+                            "kind": "skill",
+                            "value_text": "Rust",
+                            "user_quote": "a",
+                        },
+                        # Mid-word "go" matching inside "Google"
+                        {
+                            "action": "add_fact",
+                            "entry_id": work_entry.id,
+                            "kind": "skill",
+                            "value_text": "Go",
+                            "user_quote": "go",
+                        },
+                        # Fabricated metric attached to valid quote in add_fact
+                        {
+                            "action": "add_fact",
+                            "entry_id": work_entry.id,
+                            "kind": "bullet",
+                            "value_text": "Managed 50 engineers on Google Cloud",
+                            "user_quote": "worked with Google Cloud",
+                        },
+                        # Fabricated metric in replace_fact (not in existing fact or user msg)
+                        {
+                            "action": "replace_fact",
+                            "fact_id": existing_fact.id,
+                            "value_text": "Reduced latency by 20% leading 50 engineers",
+                            "user_quote": "worked with Google Cloud",
+                        },
+                        # Ungrounded project_url injected by LLM
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "Tracker",
+                            "project_url": "https://evil.example/injected",
+                            "user_quote": "add project Tracker",
+                        },
+                        # project_url on non-project entry
+                        {
+                            "action": "add_entry",
+                            "kind": "work",
+                            "title": "Cloud Intern",
+                            "project_url": "https://github.com/alice/cloud",
+                            "user_quote": "worked with Google Cloud",
+                        },
+                        # Hallucinated entry title not in user utterances
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "SecretPlatform",
+                            "user_quote": "add project Tracker",
+                        },
+                        # Hallucinated organization not in user utterances
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "Tracker",
+                            "organization": "MetaLabs",
+                            "user_quote": "add project Tracker",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        req = VaultAssistantRequest(
+            message=(
+                "I worked with Google Cloud https://github.com/alice/cloud and "
+                "want to add project Tracker."
+            )
+        )
+        resp = service.handle_message(user_id, req, PoisonedAI())
+        assert resp.applied_changes == []
+        assert resp.rejected_count == 8
+        assert resp.vault_hash == initial_hash
+
+        # Standalone short skill quote "Go" on word boundary IS accepted
+        class ValidShortSkillAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Added Go and C#.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        {
+                            "action": "add_fact",
+                            "entry_id": work_entry.id,
+                            "kind": "skill",
+                            "value_text": "Go",
+                            "user_quote": "Go",
+                        },
+                        {
+                            "action": "add_fact",
+                            "entry_id": work_entry.id,
+                            "kind": "skill",
+                            "value_text": "C#",
+                            "user_quote": "C#",
+                        },
+                    ],
+                }
+
+        ok_resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(message="I also used Go and C# at Acme."),
+            ValidShortSkillAI(),
+        )
+        assert ok_resp.rejected_count == 0
+        assert [c.action for c in ok_resp.applied_changes] == ["add_fact", "add_fact"]
+    finally:
+        storage.close()
+
+
+def test_rename_entry_preserves_existing_metadata_and_add_entry_allows_null_is_current(tmp_path):
+    storage, repo, user_id = _create_user_and_repo(tmp_path)
+    try:
+        entry = repo.create_entry(
+            user_id,
+            VaultEntryCreate(
+                kind="work",
+                title="SWE",
+                organization="Acme Corp",
+                location="Austin, TX",
+                start_date="2023",
+                end_date="2025",
+            ),
+        )
+
+        class StubAI:
+            def run_vault_assistant(self, payload):
+                return {
+                    "reply": "Updated title and added project.",
+                    "needs_clarification": False,
+                    "mutations": [
+                        {
+                            "action": "rename_entry",
+                            "entry_id": entry.id,
+                            "title": "Senior SWE",
+                            "organization": "",
+                            "location": "",
+                            "start_date": "",
+                            "end_date": "",
+                            "user_quote": "rename SWE to Senior SWE",
+                        },
+                        {
+                            "action": "add_entry",
+                            "kind": "project",
+                            "title": "PulseAPI",
+                            "is_current": None,
+                            "project_url": "https://github.com/alice/pulse-api",
+                            "user_quote": "add project PulseAPI at https://github.com/alice/pulse-api",
+                        },
+                    ],
+                }
+
+        service = VaultAssistantService(repo)
+        resp = service.handle_message(
+            user_id,
+            VaultAssistantRequest(
+                message=(
+                    "Please rename SWE to Senior SWE and add project PulseAPI "
+                    "at https://github.com/alice/pulse-api."
+                )
+            ),
+            StubAI(),
+        )
+        assert resp.rejected_count == 0
+        assert [c.action for c in resp.applied_changes] == ["rename_entry", "add_entry"]
+
+        updated = repo.get_entry(user_id, entry.id)
+        assert updated.title == "Senior SWE"
+        assert updated.organization == "Acme Corp"
+        assert updated.location == "Austin, TX"
+        assert updated.start_date == "2023"
+        assert updated.end_date == "2025"
+
+        added = next(e for e in repo.list_entries(user_id) if e.title == "PulseAPI")
+        assert added.is_current is False
+        assert added.project_url == "https://github.com/alice/pulse-api"
+    finally:
+        storage.close()
+
+
+def test_vault_assistant_request_validation_caps():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        VaultAssistantRequest(message="   \t\n  ")
+
+    with pytest.raises(ValidationError):
+        VaultAssistantRequest(
+            message="hi",
+            history=[AssistantMessage(role="user", content="msg") for _ in range(21)],
+        )
+
+    with pytest.raises(ValidationError):
+        AssistantMessage(role="user", content="x" * 4001)

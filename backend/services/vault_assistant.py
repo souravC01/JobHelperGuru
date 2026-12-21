@@ -1,6 +1,7 @@
-from typing import Any, Dict, List, Literal, Optional, Sequence
+import re
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.models_vault import (
     VaultDecisionRequest,
@@ -21,14 +22,26 @@ from backend.services.ai_engine import AIEngine, sanitize_dashes
 from backend.services.document_parser import normalize_safe_http_url
 
 
+_SHORT_SKILL_QUOTES = frozenset({"go", "c#", "c++"})
+_NUMERIC_RE = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*(?:%)?")
+_TOKEN_RE = re.compile(r"[a-z0-9+#]+")
+
+
 class AssistantMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str
+    content: str = Field(..., max_length=4000)
 
 
 class VaultAssistantRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
-    history: List[AssistantMessage] = Field(default_factory=list)
+    history: List[AssistantMessage] = Field(default_factory=list, max_length=20)
+
+    @field_validator("message")
+    @classmethod
+    def reject_blank_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
 
 
 class AppliedMutation(BaseModel):
@@ -95,9 +108,40 @@ def _verify_user_quote(
     norm_quote = normalize_text(raw_quote)
     if not norm_quote:
         return None
-    if any(norm_quote in utterance for utterance in normalized_utterances):
+    if len(norm_quote) < 3 and norm_quote not in _SHORT_SKILL_QUOTES:
+        return None
+    pattern = re.compile(rf"(?<!\w){re.escape(norm_quote)}(?!\w)")
+    if any(pattern.search(utterance) for utterance in normalized_utterances):
         return raw_quote
     return None
+
+
+def _extract_tokens(text: str) -> List[str]:
+    return _TOKEN_RE.findall(normalize_text(text))
+
+
+def _tokens_grounded(text: str, user_tokens: Set[str]) -> bool:
+    tokens = _extract_tokens(text)
+    return bool(tokens) and all(token in user_tokens for token in tokens)
+
+
+def _extract_numbers(text: str) -> List[str]:
+    return _NUMERIC_RE.findall(text or "")
+
+
+def _numbers_grounded(
+    value_text: str,
+    allowed_numbers: Set[str],
+) -> bool:
+    return all(num in allowed_numbers for num in _extract_numbers(value_text))
+
+
+def _url_grounded(url: str, normalized_utterances: Sequence[str]) -> bool:
+    norm_url = normalize_text(url)
+    if not norm_url:
+        return False
+    pattern = re.compile(rf"(?<!\w){re.escape(norm_url)}(?=$|[\s,.;:)\]>'\"])")
+    return any(pattern.search(utterance) for utterance in normalized_utterances)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -144,24 +188,45 @@ class VaultAssistantService:
         if not verified_quote:
             return None
 
+        user_tokens: Set[str] = {
+            token
+            for utterance in normalized_utterances
+            for token in _extract_tokens(utterance)
+        }
+        user_numbers: Set[str] = {
+            num
+            for utterance in normalized_utterances
+            for num in _extract_numbers(utterance)
+        }
+
         try:
             if action == "add_entry":
                 kind = _require_non_empty_str(mutation.get("kind"), "kind")
                 if kind not in VALID_ENTRY_KINDS:
                     return None
                 title = _require_non_empty_str(mutation.get("title"), "title")
+                if not _tokens_grounded(title, user_tokens):
+                    return None
                 organization = _optional_str(mutation.get("organization"), "organization")
+                if organization and not _tokens_grounded(organization, user_tokens):
+                    return None
                 location = _optional_str(mutation.get("location"), "location")
                 start_date = _optional_str(mutation.get("start_date"), "start_date")
                 end_date = _optional_str(mutation.get("end_date"), "end_date")
                 raw_is_current = mutation.get("is_current", False)
-                if not isinstance(raw_is_current, bool):
+                if raw_is_current is None:
+                    is_current = False
+                elif isinstance(raw_is_current, bool):
+                    is_current = raw_is_current
+                else:
                     return None
                 raw_url = _optional_str(mutation.get("project_url"), "project_url")
                 project_url = ""
                 if raw_url:
+                    if kind != "project":
+                        return None
                     safe_url = normalize_safe_http_url(raw_url)
-                    if not safe_url:
+                    if not safe_url or not _url_grounded(safe_url, normalized_utterances):
                         return None
                     project_url = safe_url
                 created = self.vault_repo.create_entry(
@@ -173,7 +238,7 @@ class VaultAssistantService:
                         location=location,
                         start_date=start_date,
                         end_date=end_date,
-                        is_current=raw_is_current,
+                        is_current=is_current,
                         project_url=project_url,
                     ),
                 )
@@ -189,6 +254,8 @@ class VaultAssistantService:
                 if kind not in VALID_FACT_KINDS:
                     return None
                 value_text = _require_non_empty_str(mutation.get("value_text"), "value_text")
+                if not _numbers_grounded(value_text, user_numbers):
+                    return None
                 raw_entry_id = mutation.get("entry_id")
                 entry_id: Optional[str]
                 if raw_entry_id is None:
@@ -215,6 +282,14 @@ class VaultAssistantService:
             if action == "replace_fact":
                 fact_id = _require_non_empty_str(mutation.get("fact_id"), "fact_id")
                 value_text = _require_non_empty_str(mutation.get("value_text"), "value_text")
+                existing_fact = self.vault_repo.get_fact(user_id, fact_id)
+                if existing_fact is None:
+                    return None
+                allowed_numbers = set(user_numbers)
+                for alt in existing_fact.alternatives:
+                    allowed_numbers.update(_extract_numbers(alt.value_text))
+                if not _numbers_grounded(value_text, allowed_numbers):
+                    return None
                 updated_fact = self.vault_repo.update_manual_fact(
                     user_id,
                     fact_id,
@@ -230,12 +305,29 @@ class VaultAssistantService:
 
             if action == "rename_entry":
                 entry_id = _require_non_empty_str(mutation.get("entry_id"), "entry_id")
+                existing_entry = self.vault_repo.get_entry(user_id, entry_id)
+                if existing_entry is None:
+                    return None
                 update_kwargs: Dict[str, Any] = {}
-                for field_name in ("title", "organization", "location", "start_date", "end_date"):
+                if "title" in mutation and mutation["title"] is not None:
+                    cleaned_title = _optional_str(mutation["title"], "title")
+                    if not cleaned_title or not _tokens_grounded(cleaned_title, user_tokens):
+                        return None
+                    update_kwargs["title"] = cleaned_title
+                for field_name in ("organization", "location", "start_date", "end_date", "project_url"):
                     if field_name in mutation and mutation[field_name] is not None:
                         cleaned = _optional_str(mutation[field_name], field_name)
-                        if field_name == "title" and not cleaned:
+                        if not cleaned:
+                            continue
+                        if field_name == "organization" and not _tokens_grounded(cleaned, user_tokens):
                             return None
+                        if field_name == "project_url":
+                            if existing_entry.kind != "project":
+                                return None
+                            safe_url = normalize_safe_http_url(cleaned)
+                            if not safe_url or not _url_grounded(safe_url, normalized_utterances):
+                                return None
+                            cleaned = safe_url
                         update_kwargs[field_name] = cleaned
                 if "is_current" in mutation and mutation["is_current"] is not None:
                     if not isinstance(mutation["is_current"], bool):
