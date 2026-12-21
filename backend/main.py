@@ -50,6 +50,7 @@ from backend.services.resume_files import ResumeFileManager, format_content_disp
 from backend.services.outbound_http import SSRFBlockedError
 
 from backend.routers.auth import router as auth_router, get_current_user, get_optional_user, set_storage_service
+from backend.routers.vault import router as vault_router
 
 
 class LimitBodySizeMiddleware:
@@ -139,6 +140,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="JobHelperGuru API", version="1.0.0", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(vault_router)
 
 # Body size limit middleware
 app.add_middleware(LimitBodySizeMiddleware)
@@ -205,11 +207,10 @@ def get_ai_engine(user_id: Optional[str] = None) -> AIEngine:
             api_key="",
             model_name="offline-heuristic",
         )
-    api_key = settings.api_key
     if settings.active_profile_id:
-        profile_key = storage.get_provider_profile_secret(settings.active_profile_id, user_id=user_id)
-        if profile_key:
-            api_key = profile_key
+        api_key = storage.get_provider_profile_secret(settings.active_profile_id, user_id=user_id) or ""
+    else:
+        api_key = settings.api_key
     return AIEngine(
         api_base_url=settings.api_base_url,
         api_key=api_key,

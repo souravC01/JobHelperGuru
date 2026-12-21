@@ -74,6 +74,15 @@ def extract_raw_content_from_response(resp: Any) -> str:
     return str(val).strip()
 
 
+def parse_needs_clarification(raw: Any) -> bool:
+    """Fail-closed parser for LLM needs_clarification flags."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"", "false", "0", "no"}
+    return bool(raw)
+
+
 def sanitize_dashes(text: str) -> str:
     """Replaces any unicode em-dash or en-dash with standard hyphen (-)."""
     if not text:
@@ -849,4 +858,142 @@ Return strict JSON:
             cover_letter_pitch=pitch,
             connection_note=note,
         )
+
+    # --- 5. Candidate Fact Vault Extraction ---
+    def extract_vault_facts(self, batch_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract structured entries and verbatim-grounded claims from one resume batch."""
+        with self._client_scope() as client:
+            if not client:
+                raise RuntimeError("AI provider API key is required for vault extraction.")
+            system_prompt = (
+                "You are a strict, factual resume parser for a Candidate Fact Vault.\n"
+                "Extract ONLY facts explicitly stated in the provided resume blocks.\n"
+                "Rules:\n"
+                "- Return strict JSON only, with keys \"entries\" and \"claims\".\n"
+                "- Schema:\n"
+                "  {\"entries\": [{\"kind\": \"work|internship|project|education|certification\", "
+                "\"title\": \"...\", \"organization\": \"...\", \"location\": \"...\", "
+                "\"start_date\": \"...\", \"end_date\": \"...\", \"is_current\": false, "
+                "\"heading_block_indices\": [1, 2]}], "
+                "\"claims\": [{\"entry_ref_index\": 0 | null, \"existing_entry_id\": \"optional-id-or-null\", "
+                "\"kind\": \"bullet|skill|metric|tool|coursework\", "
+                "\"value_text\": \"...\", \"block_index\": 3, \"quote_text\": \"...\"}]}\n"
+                "- Never invent, infer, or embellish facts, metrics, skills, dates, titles, or URLs.\n"
+                "- Do NOT include raw http:// or https:// URLs in value_text.\n"
+                "- For every claim, block_index must match an exact index from the provided blocks, "
+                "and quote_text must be copied verbatim with exact characters from that block "
+                "(including any dashes or punctuation present in the source).\n"
+                "- value_text must appear verbatim (case-insensitive) inside quote_text or the cited block "
+                "without altering characters from the source.\n"
+                "- For two-line headers (role title on one block, company/dates on the next block), "
+                "include both block indices in heading_block_indices.\n"
+                "- If a claim continues an entry listed in existing_entries, set entry_ref_index to null "
+                "and existing_entry_id to that entry's id.\n"
+                "- Do not introduce unicode em-dashes or en-dashes in normalized metadata fields; "
+                "only preserve them inside verbatim quote_text/value_text when present in the source block."
+            )
+            request_kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(batch_payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 2000,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                except Exception as exc:
+                    if "response_format" not in str(exc).lower():
+                        raise
+                    fallback_kwargs = dict(request_kwargs)
+                    fallback_kwargs.pop("response_format", None)
+                    resp = client.chat.completions.create(**fallback_kwargs)
+                raw_content = extract_raw_content_from_response(resp)
+                data = extract_json_from_llm_response(raw_content)
+                if not isinstance(data, dict):
+                    raise ValueError("Vault extraction response must be a JSON object.")
+                entries = data.get("entries", [])
+                claims = data.get("claims", [])
+                if not isinstance(entries, list) or not isinstance(claims, list):
+                    raise ValueError("Vault extraction response must contain list fields 'entries' and 'claims'.")
+                return {"entries": entries, "claims": claims}
+            except Exception as e:
+                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+
+    # --- 6. Conversational Fact Vault Assistant ---
+    def run_vault_assistant(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Interpret a candidate message against the non-PII vault summary and propose grounded mutations."""
+        with self._client_scope() as client:
+            if not client:
+                raise RuntimeError("AI provider API key is required for the vault assistant.")
+            system_prompt = (
+                "You are a strict, helpful Candidate Fact Vault assistant.\n"
+                "Respond to the candidate's message using ONLY the provided non-PII vault summary "
+                "and conversation history.\n"
+                "Rules:\n"
+                "- Return strict JSON only with keys \"reply\", \"needs_clarification\", and \"mutations\".\n"
+                "- Schema:\n"
+                "  {\"reply\": \"...\", \"needs_clarification\": false, \"mutations\": [\n"
+                "    {\"action\": \"add_entry\", \"user_quote\": \"...\", "
+                "\"kind\": \"work|internship|project|education|certification\", \"title\": \"...\", "
+                "\"organization\": \"\", \"location\": \"\", \"start_date\": \"\", \"end_date\": \"\", "
+                "\"is_current\": false, \"project_url\": \"\"},\n"
+                "    {\"action\": \"add_fact\", \"user_quote\": \"...\", \"entry_id\": \"id-or-null\", "
+                "\"kind\": \"bullet|skill|metric|tool|coursework\", \"value_text\": \"...\"},\n"
+                "    {\"action\": \"replace_fact\", \"user_quote\": \"...\", \"fact_id\": \"...\", "
+                "\"value_text\": \"...\"},\n"
+                "    {\"action\": \"rename_entry\", \"user_quote\": \"...\", \"entry_id\": \"...\", "
+                "\"title\": \"...\", \"organization\": \"optional\", \"start_date\": \"optional\", "
+                "\"end_date\": \"optional\"},\n"
+                "    {\"action\": \"exclude_fact\", \"user_quote\": \"...\", \"fact_id\": \"...\", "
+                "\"exclusion_note\": \"optional\"}\n"
+                "  ]}\n"
+                "- Every mutation MUST include \"user_quote\" copied verbatim from a user message "
+                "(never from assistant messages or vault entries).\n"
+                "- Never invent, infer, or embellish facts, metrics, skills, dates, titles, or URLs.\n"
+                "- If the target entry/fact or requested change is ambiguous, set "
+                "\"needs_clarification\": true, \"mutations\": [], and ask one concise question in \"reply\".\n"
+                "- Never use unicode em-dashes or en-dashes in \"reply\"; use standard hyphens (-)."
+            )
+            request_kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 1500,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                except Exception as exc:
+                    if "response_format" not in str(exc).lower():
+                        raise
+                    fallback_kwargs = dict(request_kwargs)
+                    fallback_kwargs.pop("response_format", None)
+                    resp = client.chat.completions.create(**fallback_kwargs)
+                raw_content = extract_raw_content_from_response(resp)
+                data = extract_json_from_llm_response(raw_content)
+                if not isinstance(data, dict):
+                    raise ValueError("Vault assistant response must be a JSON object.")
+                reply = sanitize_dashes(str(data.get("reply") or "")).strip()
+                raw_clarify = data.get("needs_clarification", False)
+                needs_clarification = parse_needs_clarification(raw_clarify)
+                mutations = data.get("mutations", [])
+                if mutations is None:
+                    mutations = []
+                if not isinstance(mutations, list):
+                    raise ValueError("Vault assistant response field 'mutations' must be a list.")
+                return {
+                    "reply": reply,
+                    "needs_clarification": needs_clarification,
+                    "mutations": mutations,
+                }
+            except Exception as e:
+                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
