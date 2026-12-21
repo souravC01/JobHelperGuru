@@ -379,6 +379,22 @@ class VaultRepository:
         )
         return cursor.fetchone() is not None
 
+    def _attachment_exists(self, cursor: Any, user_id: str, attachment_id: str) -> bool:
+        cursor.execute(
+            self.engine.format_sql(
+                "SELECT id FROM attachments WHERE id = ? AND user_id = ? LIMIT 1"
+            ),
+            (attachment_id, user_id),
+        )
+        return cursor.fetchone() is not None
+
+    def _lock_user_for_update(self, cursor: Any, user_id: str) -> None:
+        if self.engine.is_postgres:
+            cursor.execute(
+                "SELECT id FROM users WHERE id = %s FOR UPDATE",
+                (user_id,),
+            )
+
     def _get_entry_in_cursor(
         self, cursor: Any, user_id: str, entry_id: str
     ) -> Optional[VaultEntry]:
@@ -566,6 +582,10 @@ class VaultRepository:
         source_id = str(uuid.uuid4())
         warnings = list(extraction_warnings or [])
         with self.engine.cursor() as cursor:
+            if attachment_id is not None and not self._attachment_exists(
+                cursor, uid, attachment_id
+            ):
+                raise ValueError("Attachment not found for user.")
             cursor.execute(
                 self.engine.format_sql(
                     "INSERT INTO vault_sources ("
@@ -872,6 +892,7 @@ class VaultRepository:
 
         now = utc_now_iso()
         with self.engine.immediate_cursor() as cursor:
+            self._lock_user_for_update(cursor, uid)
             source_entry = self._get_entry_in_cursor(cursor, uid, source_entry_id)
             target_entry = self._get_entry_in_cursor(cursor, uid, target_entry_id)
             if not source_entry or not target_entry:
@@ -936,6 +957,12 @@ class VaultRepository:
                 }
                 introduced_conflict = False
                 for src_alt in src_fact.alternatives:
+                    if (
+                        compute_dedup_key(src_fact.kind, target_entry_id, src_alt.value_text)
+                        != new_key
+                    ):
+                        # Skip superseded pre-edit alternatives from update_manual_fact.
+                        continue
                     norm_val = normalize_text(src_alt.value_text)
                     matching_alt = target_alts_by_norm.get(norm_val)
                     if matching_alt is not None:
@@ -951,9 +978,10 @@ class VaultRepository:
                     else:
                         cursor.execute(
                             self.engine.format_sql(
-                                "UPDATE vault_fact_alternatives SET fact_id = ? WHERE id = ?"
+                                "UPDATE vault_fact_alternatives SET fact_id = ? "
+                                "WHERE id = ? AND fact_id = ?"
                             ),
-                            (existing_target.id, src_alt.id),
+                            (existing_target.id, src_alt.id, src_fact.id),
                         )
                         target_alts_by_norm[norm_val] = src_alt
                         existing_target.alternatives.append(src_alt)
@@ -1018,6 +1046,7 @@ class VaultRepository:
         now = utc_now_iso()
 
         with self.engine.immediate_cursor() as cursor:
+            self._lock_user_for_update(cursor, uid)
             if entry_id is not None and not self._entry_exists(cursor, uid, entry_id):
                 raise ValueError("Entry not found for user.")
             if vault_source_id is not None and not self._source_exists(
@@ -1027,7 +1056,8 @@ class VaultRepository:
 
             cursor.execute(
                 self.engine.format_sql(
-                    "SELECT * FROM vault_facts WHERE user_id = ? AND dedup_key = ? LIMIT 1"
+                    "SELECT * FROM vault_facts WHERE user_id = ? AND dedup_key = ? "
+                    "ORDER BY created_at ASC, id ASC LIMIT 1"
                 ),
                 (uid, dedup_key),
             )
@@ -1117,6 +1147,7 @@ class VaultRepository:
         now = utc_now_iso()
 
         with self.engine.immediate_cursor() as cursor:
+            self._lock_user_for_update(cursor, uid)
             if fact_in.entry_id is not None and not self._entry_exists(
                 cursor, uid, fact_in.entry_id
             ):
@@ -1124,7 +1155,8 @@ class VaultRepository:
 
             cursor.execute(
                 self.engine.format_sql(
-                    "SELECT id FROM vault_facts WHERE user_id = ? AND dedup_key = ? LIMIT 1"
+                    "SELECT id FROM vault_facts WHERE user_id = ? AND dedup_key = ? "
+                    "ORDER BY created_at ASC, id ASC LIMIT 1"
                 ),
                 (uid, dedup_key),
             )
@@ -1172,6 +1204,7 @@ class VaultRepository:
         now = utc_now_iso()
 
         with self.engine.immediate_cursor() as cursor:
+            self._lock_user_for_update(cursor, uid)
             existing = self._load_fact_in_cursor(cursor, uid, fact_id)
             if existing is None:
                 return None
@@ -1180,7 +1213,7 @@ class VaultRepository:
             cursor.execute(
                 self.engine.format_sql(
                     "SELECT id FROM vault_facts WHERE user_id = ? AND dedup_key = ? AND id != ? "
-                    "LIMIT 1"
+                    "ORDER BY created_at ASC, id ASC LIMIT 1"
                 ),
                 (uid, new_key, fact_id),
             )

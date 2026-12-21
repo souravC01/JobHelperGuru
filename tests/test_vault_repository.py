@@ -616,3 +616,143 @@ def test_apply_decision_and_approve_batch_rules(tmp_path):
         assert repo.get_fact(user_a, conflicted.id).status == "conflicted"
     finally:
         storage.close()
+
+
+def test_create_source_rejects_foreign_or_missing_attachment_id(tmp_path):
+    storage, user_a, user_b = _make_storage_and_users(tmp_path)
+    try:
+        repo = storage.vault
+        att_a = storage.create_attachment(
+            user_id=user_a,
+            storage_backend="local",
+            object_key="resumes/alice.pdf",
+            original_filename="alice.pdf",
+            content_type="application/pdf",
+            size_bytes=123,
+        )
+
+        # User A can attach their own attachment.
+        own_source = repo.create_source(user_a, "Alice PDF", attachment_id=att_a.id)
+        assert own_source.attachment_id == att_a.id
+
+        # User B cannot reference User A's attachment.
+        with pytest.raises(ValueError, match="Attachment not found for user."):
+            repo.create_source(user_b, "Hijacked PDF", attachment_id=att_a.id)
+
+        # Non-existent attachment IDs are rejected.
+        with pytest.raises(ValueError, match="Attachment not found for user."):
+            repo.create_source(user_a, "Missing PDF", attachment_id="att-does-not-exist")
+    finally:
+        storage.close()
+
+
+def test_merge_entries_skips_superseded_pre_edit_alternatives(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    try:
+        repo = storage.vault
+        src = repo.create_source(user_a, "Resume 1")
+        target = repo.create_entry(
+            user_a, VaultEntryCreate(kind="work", title="SWE", organization="Acme Corp")
+        )
+        source = repo.create_entry(
+            user_a, VaultEntryCreate(kind="internship", title="Intern", organization="Acme")
+        )
+
+        target_fact = repo.create_manual_fact(
+            user_a,
+            VaultFactCreate(
+                entry_id=target.id,
+                kind="bullet",
+                value_text="Built gRPC APIs in Go",
+                quote_text="Target quote",
+            ),
+        )
+        assert target_fact.status == "approved"
+
+        # Import an older claim in source, then edit it to match target's fact.
+        src_fact = repo.merge_imported_claim(
+            user_a,
+            entry_id=source.id,
+            kind="bullet",
+            value_text="Built REST APIs in Java",
+            vault_source_id=src.id,
+            quote_text="Old resume quote",
+        )
+        edited_src_fact = repo.update_manual_fact(
+            user_a,
+            src_fact.id,
+            VaultFactUpdate(value_text="Built gRPC APIs in Go", quote_text="Edited source quote"),
+        )
+        assert edited_src_fact is not None
+        assert len(edited_src_fact.alternatives) == 2
+
+        merged_entry = repo.merge_entries(user_a, source.id, target.id)
+        assert merged_entry.id == target.id
+        assert repo.get_entry(user_a, source.id) is None
+
+        refreshed = repo.get_fact(user_a, target_fact.id)
+        assert refreshed is not None
+        assert refreshed.status == "approved"
+        assert refreshed.chosen_alternative_id == target_fact.chosen_alternative_id
+        assert len(refreshed.alternatives) == 1
+        assert refreshed.alternatives[0].value_text == "Built gRPC APIs in Go"
+        quotes = {s.quote_text for s in refreshed.alternatives[0].sources}
+        assert quotes == {"Target quote", "Edited source quote"}
+    finally:
+        storage.close()
+
+
+def test_postgres_mutations_lock_user_row_for_update(monkeypatch):
+    from contextlib import contextmanager
+
+    executed = []
+
+    class FakeCursor:
+        def __init__(self):
+            self.rowcount = 0
+
+        def execute(self, sql, params=()):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+    class FakeEngine:
+        is_postgres = True
+
+        @contextmanager
+        def immediate_cursor(self):
+            yield FakeCursor()
+
+        def format_sql(self, sql):
+            return sql.replace("%", "%%").replace("?", "%s")
+
+    repo = VaultRepository(FakeEngine())
+    lock_sql = "SELECT id FROM users WHERE id = %s FOR UPDATE"
+
+    # merge_imported_claim
+    executed.clear()
+    with pytest.raises(RuntimeError):
+        repo.merge_imported_claim("user-1", None, "skill", "Python")
+    assert executed[0] == (lock_sql, ("user-1",))
+
+    # create_manual_fact
+    executed.clear()
+    with pytest.raises(RuntimeError):
+        repo.create_manual_fact("user-1", VaultFactCreate(kind="skill", value_text="Go"))
+    assert executed[0] == (lock_sql, ("user-1",))
+
+    # update_manual_fact
+    executed.clear()
+    assert repo.update_manual_fact("user-1", "fact-1", VaultFactUpdate(value_text="Rust")) is None
+    assert executed[0] == (lock_sql, ("user-1",))
+
+    # merge_entries
+    executed.clear()
+    with pytest.raises(ValueError, match="Source or target entry not found."):
+        repo.merge_entries("user-1", "e1", "e2")
+    assert executed[0] == (lock_sql, ("user-1",))
+
