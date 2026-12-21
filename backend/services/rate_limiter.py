@@ -39,19 +39,26 @@ class RateLimiter:
 
         if self.storage.is_postgres:
             with self.storage._get_cursor() as cursor:
-                cursor.execute(
-                    """
-                    INSERT INTO rate_limits (bucket, subject, count, reset_at)
-                    VALUES (%s, %s, 0, %s)
-                    ON CONFLICT (bucket, subject) DO NOTHING
-                    """,
-                    (bucket, subject, now + window_seconds),
-                )
-                cursor.execute(
-                    "SELECT count, reset_at FROM rate_limits WHERE bucket = %s AND subject = %s FOR UPDATE",
-                    (bucket, subject),
-                )
-                row = cursor.fetchone()
+                row = None
+                for _ in range(3):
+                    cursor.execute(
+                        """
+                        INSERT INTO rate_limits (bucket, subject, count, reset_at)
+                        VALUES (%s, %s, 0, %s)
+                        ON CONFLICT (bucket, subject) DO NOTHING
+                        """,
+                        (bucket, subject, now + window_seconds),
+                    )
+                    cursor.execute(
+                        "SELECT count, reset_at FROM rate_limits WHERE bucket = %s AND subject = %s FOR UPDATE",
+                        (bucket, subject),
+                    )
+                    row = cursor.fetchone()
+                    if row is not None:
+                        break
+                if row is None:
+                    # Fail closed with a short retry delay if concurrent cleanup repeatedly deletes the row.
+                    return False, 0, 1.0
                 r = dict(row)
                 count = int(r["count"])
                 reset_at = float(r["reset_at"])

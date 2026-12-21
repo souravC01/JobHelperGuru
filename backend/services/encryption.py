@@ -55,9 +55,10 @@ def decrypt_value(value: Optional[str]) -> Optional[str]:
 
     if is_versioned or is_legacy_token:
         raw_token = val[3:] if is_versioned else val
+        fernet = _get_fernet()
         try:
-            return _get_fernet().decrypt(raw_token.encode("utf-8")).decode("utf-8")
-        except (InvalidToken, Exception) as e:
+            return fernet.decrypt(raw_token.encode("utf-8")).decode("utf-8")
+        except InvalidToken as e:
             raise DecryptionError(
                 "Failed to decrypt sensitive value. The encryption key may have changed or data is corrupted. "
                 "Please re-enter the provider key."

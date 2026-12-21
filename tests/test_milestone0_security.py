@@ -419,3 +419,85 @@ def test_scraper_passes_browser_headers_and_extracts_once(monkeypatch):
     assert "Backend Engineer" in job.title
     assert json_ld_calls == 1
     assert "Mozilla/5.0" in captured_headers.get("User-Agent", "")
+
+
+def test_rate_limiter_postgres_retries_when_row_deleted_by_cleanup():
+    from contextlib import contextmanager
+    from backend.services.rate_limiter import RateLimiter
+
+    fetch_results = [None, {"count": 0, "reset_at": 1060.0}]
+    executed_sql = []
+    lock_was_held = []
+
+    class FakeCursor:
+        def execute(self, sql, params=None):
+            executed_sql.append(" ".join(sql.split()))
+            lock_was_held.append(limiter._lock.locked())
+
+        def fetchone(self):
+            return fetch_results.pop(0)
+
+    class FakeStorage:
+        is_postgres = True
+
+        @contextmanager
+        def _get_cursor(self):
+            yield FakeCursor()
+
+    limiter = RateLimiter(FakeStorage())
+    allowed, remaining, retry_after = limiter.check(
+        bucket="pg_race",
+        subject="user_1",
+        limit=5,
+        window_seconds=60,
+        now_epoch=1000.0,
+    )
+    assert allowed is True
+    assert remaining == 4
+    assert retry_after == 0.0
+    assert fetch_results == []
+    assert not any(lock_was_held)
+    assert sum("INSERT INTO rate_limits" in s for s in executed_sql) == 2
+    assert sum("FOR UPDATE" in s for s in executed_sql) == 2
+    assert sum("UPDATE rate_limits SET count = 1" in s for s in executed_sql) == 1
+
+
+def test_decode_access_token_propagates_insecure_secret_error(monkeypatch):
+    monkeypatch.setenv("APP_MODE", "production")
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", "x" * 40)
+
+    with pytest.raises(InsecureSecretError):
+        auth_service.decode_access_token("any.jwt.token")
+
+
+def test_decrypt_value_propagates_insecure_secret_error(monkeypatch):
+    monkeypatch.setenv("APP_MODE", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", "y" * 40)
+    monkeypatch.delenv("SETTINGS_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+
+    with pytest.raises(InsecureSecretError):
+        encryption.decrypt_value("v1:fake")
+
+
+def test_config_strips_whitespace_secrets_and_ignores_render_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setenv("JWT_SECRET_KEY", "   ")
+    monkeypatch.setenv("SETTINGS_ENCRYPTION_KEY", "   ")
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+
+    monkeypatch.setenv("APP_MODE", "test")
+    test_cfg = load_config()
+    assert test_cfg.jwt_secret_key == "test-jwt-secret-key-for-automated-tests-32chars"
+    assert test_cfg.encryption_secret == "test-enc-secret-key-for-automated-tests-32chars"
+    assert test_cfg.trust_proxy_headers is False
+
+    monkeypatch.setenv("APP_MODE", "local")
+    monkeypatch.setenv("LOCAL_SECRETS_DIR", str(tmp_path))
+    local_cfg = load_config()
+    assert len(local_cfg.jwt_secret_key) >= 32
+    assert len(local_cfg.encryption_secret) >= 32
+    assert local_cfg.trust_proxy_headers is False
+

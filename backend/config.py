@@ -117,8 +117,8 @@ def load_config() -> AppConfig:
     if trust_proxies_env is not None:
         trust_proxies = trust_proxies_env.strip().lower() in ("true", "1", "yes")
     else:
-        # Auto-enable in production or when running on Render/cloud platforms
-        trust_proxies = (raw_mode == "production") or bool(os.getenv("RENDER"))
+        # Auto-enable in production
+        trust_proxies = raw_mode == "production"
 
     # SMTP configuration
     smtp_host = os.getenv("SMTP_HOST")
@@ -185,8 +185,8 @@ def load_config() -> AppConfig:
 
     elif raw_mode == "local":
         local_secrets = _get_or_create_local_secrets(os.getenv("LOCAL_SECRETS_DIR"))
-        jwt_key = os.getenv("JWT_SECRET_KEY") or local_secrets["jwt_secret_key"]
-        enc_key = os.getenv("SETTINGS_ENCRYPTION_KEY") or os.getenv("SECRET_KEY") or local_secrets["encryption_secret"]
+        jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip() or local_secrets["jwt_secret_key"]
+        enc_key = (os.getenv("SETTINGS_ENCRYPTION_KEY") or os.getenv("SECRET_KEY") or "").strip() or local_secrets["encryption_secret"]
 
         return AppConfig(
             app_mode="local",
@@ -215,8 +215,8 @@ def load_config() -> AppConfig:
         )
 
     else:  # test mode
-        jwt_key = os.getenv("JWT_SECRET_KEY") or "test-jwt-secret-key-for-automated-tests-32chars"
-        enc_key = os.getenv("SETTINGS_ENCRYPTION_KEY") or "test-enc-secret-key-for-automated-tests-32chars"
+        jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip() or "test-jwt-secret-key-for-automated-tests-32chars"
+        enc_key = (os.getenv("SETTINGS_ENCRYPTION_KEY") or "").strip() or "test-enc-secret-key-for-automated-tests-32chars"
 
         return AppConfig(
             app_mode="test",
