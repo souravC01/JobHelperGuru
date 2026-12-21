@@ -212,19 +212,31 @@ def test_rate_limiter_cleanup_expired():
     assert cleaned >= 1
 
 
-def test_get_client_ip_render_proxy_header():
+def test_get_client_ip_ignores_forged_vercel_and_legacy_render_headers():
     from backend.services.rate_limiter import get_client_ip
     from unittest.mock import MagicMock
 
-    req = MagicMock()
-    req.headers = {"render-proxy-client-ip": "198.51.100.42"}
-    req.client.host = "10.0.0.1"
+    req_render = MagicMock()
+    req_render.headers = {"render-proxy-client-ip": "198.51.100.42"}
+    req_render.client.host = "10.0.0.1"
+    # Legacy Render proxy header is no longer trusted
+    assert get_client_ip(req_render, trust_proxy_headers=True) == "10.0.0.1"
 
-    # With trust_proxy_headers=True, Render client IP is preferred
-    assert get_client_ip(req, trust_proxy_headers=True) == "198.51.100.42"
+    req_vercel_only = MagicMock()
+    req_vercel_only.headers = {"x-vercel-forwarded-for": "1.2.3.4, 198.51.100.42"}
+    req_vercel_only.client.host = "10.0.0.1"
+    # Forged X-Vercel-Forwarded-For must be ignored when Cloud Run is directly reachable
+    assert get_client_ip(req_vercel_only, trust_proxy_headers=True) == "10.0.0.1"
+    assert get_client_ip(req_vercel_only, trust_proxy_headers=False) == "10.0.0.1"
 
-    # With trust_proxy_headers=False, proxy header is ignored
-    assert get_client_ip(req, trust_proxy_headers=False) == "10.0.0.1"
+    req_vercel_with_xff = MagicMock()
+    req_vercel_with_xff.headers = {
+        "x-vercel-forwarded-for": "198.51.100.42",
+        "x-forwarded-for": "1.2.3.4, 203.0.113.195",
+    }
+    req_vercel_with_xff.client.host = "10.0.0.1"
+    assert get_client_ip(req_vercel_with_xff, trust_proxy_headers=True) == "203.0.113.195"
+    assert get_client_ip(req_vercel_with_xff, trust_proxy_headers=False) == "10.0.0.1"
 
 
 def test_get_client_ip_x_forwarded_for():
@@ -232,7 +244,8 @@ def test_get_client_ip_x_forwarded_for():
     from unittest.mock import MagicMock
 
     req = MagicMock()
-    req.headers = {"x-forwarded-for": "203.0.113.195, 10.0.0.1"}
+    # Cloud Run / edge proxy appends the peer IP as the rightmost hop
+    req.headers = {"x-forwarded-for": "1.2.3.4, 203.0.113.195"}
     req.client.host = "10.0.0.1"
 
     assert get_client_ip(req, trust_proxy_headers=True) == "203.0.113.195"

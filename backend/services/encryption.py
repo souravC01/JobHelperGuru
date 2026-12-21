@@ -1,6 +1,5 @@
 import base64
 import hashlib
-import os
 from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -15,17 +14,8 @@ _cached_key_fingerprint: Optional[str] = None
 
 
 def _get_raw_key() -> str:
-    raw = os.environ.get("SETTINGS_ENCRYPTION_KEY") or os.environ.get("SECRET_KEY")
-    if raw and raw.strip():
-        return raw.strip()
-    app_mode = (os.getenv("APP_MODE") or os.getenv("ENVIRONMENT") or "").lower()
-    if app_mode == "test":
-        return "test-enc-secret-key-for-automated-tests-32chars"
-    try:
-        from backend.config import load_config
-        return load_config().encryption_secret
-    except Exception:
-        return "local-fallback-encryption-key-minimum-32-chars-long"
+    from backend.config import load_config
+    return load_config().encryption_secret
 
 
 def _get_fernet() -> Fernet:
@@ -65,9 +55,10 @@ def decrypt_value(value: Optional[str]) -> Optional[str]:
 
     if is_versioned or is_legacy_token:
         raw_token = val[3:] if is_versioned else val
+        fernet = _get_fernet()
         try:
-            return _get_fernet().decrypt(raw_token.encode("utf-8")).decode("utf-8")
-        except (InvalidToken, Exception) as e:
+            return fernet.decrypt(raw_token.encode("utf-8")).decode("utf-8")
+        except InvalidToken as e:
             raise DecryptionError(
                 "Failed to decrypt sensitive value. The encryption key may have changed or data is corrupted. "
                 "Please re-enter the provider key."

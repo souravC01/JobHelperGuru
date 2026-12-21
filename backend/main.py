@@ -1,10 +1,11 @@
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
+load_dotenv(override=False)
 
 from fastapi import FastAPI, HTTPException, Response, Depends, UploadFile, File, Form, Request
 from fastapi.responses import RedirectResponse, FileResponse
@@ -130,7 +131,13 @@ class LimitBodySizeMiddleware:
                 raise
 
 
-app = FastAPI(title="JobHelperGuru API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    load_config()
+    yield
+
+
+app = FastAPI(title="JobHelperGuru API", version="1.0.0", lifespan=lifespan)
 app.include_router(auth_router)
 
 # Body size limit middleware
@@ -290,6 +297,7 @@ def analyze_job(
             not job_text
             or len(job_text.strip()) < 30
             or job_text.strip().startswith("Error fetching URL:")
+            or job_text.strip().startswith("Server returned HTTP ")
             or job_text.strip().startswith("Disallowed or private URL target")
         ):
             raise HTTPException(
@@ -356,7 +364,7 @@ def analyze_job(
         lease_service.release(lease_id)
 
 
-from backend.services.document_parser import extract_text_from_file
+from backend.services.document_parser import MAX_EXTRACTED_CHARS, extract_text_from_file
 
 # --- Resumes ---
 @app.get("/api/resumes", response_model=List[Resume])
@@ -425,10 +433,10 @@ def upload_resume_file(
             )
 
         if content_override and content_override.strip():
-            if len(content_override) > 100_000:
+            if len(content_override) > MAX_EXTRACTED_CHARS:
                 raise HTTPException(
                     status_code=422,
-                    detail="Resume content exceeds maximum limit of 100,000 characters.",
+                    detail=f"Resume content exceeds maximum limit of {MAX_EXTRACTED_CHARS:,} characters.",
                 )
             final_content = content_override.strip()
         else:
@@ -599,6 +607,11 @@ def update_resume(
     req: ResumeUpdate,
     current_user: User = Depends(get_current_user),
 ):
+    if req.content is not None and len(req.content) > MAX_EXTRACTED_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Resume text exceeds {MAX_EXTRACTED_CHARS:,} characters.",
+        )
     updated = storage.update_resume(
         resume_id,
         name=req.name,
@@ -823,34 +836,52 @@ def delete_profile(profile_id: str, current_user: User = Depends(get_current_use
 def test_ai(req: SettingsUpdate, current_user: User = Depends(get_current_user)):
     _check_user_ai_rate_limit(current_user.id)
     try:
-        api_key = req.api_key
+        api_key = (req.api_key or "").strip()
+        raw_base_url = (req.api_base_url or "").strip()
         if not api_key:
-            s = storage.get_settings(user_id=current_user.id)
-            if s.active_profile_id:
-                api_key = storage.get_provider_profile_secret(s.active_profile_id, user_id=current_user.id)
-                if not api_key:
-                    prof = storage.get_provider_profile(s.active_profile_id, user_id=current_user.id)
-                    if prof and prof.needs_reentry:
-                        return {
-                            "success": False,
-                            "message": "The server encryption key was changed since this provider key was saved. Please re-enter your API key and click 'Save & Activate Key'.",
-                        }
+            if not req.profile_id:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            prof = storage.get_provider_profile(req.profile_id, user_id=current_user.id)
+            if not prof:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            stored_url = (prof.api_base_url or "").strip().rstrip("/").lower()
+            requested_url = raw_base_url.rstrip("/").lower()
+            if not stored_url or stored_url != requested_url:
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
+            if prof.needs_reentry:
+                return {
+                    "success": False,
+                    "message": "The server encryption key was changed since this provider key was saved. Please re-enter your API key and click 'Save & Activate Key'.",
+                }
+            api_key = storage.get_provider_profile_secret(req.profile_id, user_id=current_user.id)
             if not api_key:
-                api_key = s.api_key
+                return {
+                    "success": False,
+                    "message": "Enter an API key to test a new or modified endpoint URL.",
+                }
         ai = AIEngine(
-            api_base_url=req.api_base_url or "https://integrate.api.nvidia.com/v1",
-            api_key=api_key or "",
+            api_base_url=raw_base_url or "https://integrate.api.nvidia.com/v1",
+            api_key=api_key,
             model_name=req.model_name or "nvidia/nemotron-4-340b-instruct",
         )
-        client = ai._get_client()
-        if not client or not ai.api_key:
-            return {"success": False, "message": "No API key configured. App will use offline heuristic NLP."}
+        with ai._client_scope() as client:
+            if not client or not ai.api_key:
+                return {"success": False, "message": "No API key configured. App will use offline heuristic NLP."}
 
-        resp = client.chat.completions.create(
-            model=ai.model_name,
-            messages=[{"role": "user", "content": "Ping. Respond with 'pong'"}],
-            max_tokens=100,
-        )
+            resp = client.chat.completions.create(
+                model=ai.model_name,
+                messages=[{"role": "user", "content": "Ping. Respond with 'pong'"}],
+                max_tokens=100,
+            )
         content = extract_raw_content_from_response(resp)
         response_preview = f" Response: {content}" if content else ""
         return {

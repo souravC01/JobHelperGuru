@@ -93,7 +93,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
             {verifyStatus === 'loading' && (
               <>
                 <div className="flex justify-center">
-                  <Loader2 className="w-12 h-12 text-primary-600 animate-spin" />
+                  <Loader2 className="w-12 h-12 text-[#0a66c2] animate-spin" />
                 </div>
                 <h2 className="text-xl font-bold">Verifying your email...</h2>
                 <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -116,7 +116,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
                 <div className="pt-2">
                   <button
                     onClick={handleOpenLogin}
-                    className="w-full py-2.5 px-4 rounded-xl font-medium bg-primary-600 hover:bg-primary-700 text-white shadow-md shadow-primary-500/20 transition-colors"
+                    className="w-full py-2.5 px-4 rounded-xl font-medium bg-[#0a66c2] hover:bg-[#004182] text-white shadow-md shadow-[#0a66c2]/20 transition-colors"
                   >
                     Sign In
                   </button>
@@ -168,7 +168,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
                 </p>
                 <button
                   onClick={handleOpenLogin}
-                  className="w-full py-2.5 px-4 rounded-xl font-medium bg-primary-600 hover:bg-primary-700 text-white shadow-md shadow-primary-500/20 transition-colors"
+                  className="w-full py-2.5 px-4 rounded-xl font-medium bg-[#0a66c2] hover:bg-[#004182] text-white shadow-md shadow-[#0a66c2]/20 transition-colors"
                 >
                   Sign In
                 </button>
@@ -192,7 +192,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
                       onChange={(e) => setPassword(e.target.value)}
                       required
                       placeholder="At least 8 characters"
-                      className="w-full pl-10 pr-10 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary-500"
+                      className="w-full pl-10 pr-10 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0a66c2]"
                     />
                     <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
                     <button
@@ -215,7 +215,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       required
                       placeholder="Re-enter your new password"
-                      className="w-full pl-10 pr-10 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary-500"
+                      className="w-full pl-10 pr-10 py-2.5 text-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0a66c2]"
                     />
                     <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
                   </div>
@@ -225,7 +225,7 @@ export default function AuthLinkPage({ path, onGoHome, onOpenAuth }) {
                 <button
                   type="submit"
                   disabled={resetLoading}
-                  className="w-full py-2.5 px-4 rounded-xl font-medium bg-primary-600 hover:bg-primary-700 disabled:opacity-50 text-white shadow-md shadow-primary-500/20 flex items-center justify-center gap-2 transition-colors"
+                  className="w-full py-2.5 px-4 rounded-xl font-medium bg-[#0a66c2] hover:bg-[#004182] disabled:opacity-50 text-white shadow-md shadow-[#0a66c2]/20 flex items-center justify-center gap-2 transition-colors"
                 >
                   {resetLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Set New Password'}
                 </button>

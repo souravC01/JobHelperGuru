@@ -45,8 +45,9 @@ def test_extract_from_html():
     assert "Docker" in job.raw_text
     assert job.source_url == "https://techcorp.com/jobs/456"
 
-def test_extract_greenhouse_lever_style():
+def test_extract_greenhouse_lever_style(monkeypatch):
     scraper = ScraperService()
+    monkeypatch.setattr(scraper.safe_client, "get", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline test")))
     html = """
     <html>
       <head><title>Greenhouse Job</title></head>
@@ -99,8 +100,6 @@ def test_extract_embedded_greenhouse_ats(monkeypatch):
         return MockResponse()
 
     monkeypatch.setattr("socket.getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, ("93.184.216.34", 0))])
-    monkeypatch.setattr("backend.services.scraper.CURL_CFFI_AVAILABLE", False)
-    monkeypatch.setattr(scraper.session, "get", mock_get)
     monkeypatch.setattr(scraper.safe_client, "get", mock_get)
 
     job = scraper.scrape_url("https://www.acme.com/careers?gh_jid=12345")
@@ -211,10 +210,7 @@ def test_scrape_captured_job_uses_protected_transport(monkeypatch):
         text = captured_html
 
     monkeypatch.setattr("socket.getaddrinfo", lambda *args, **kwargs: [(None, None, None, None, ("93.184.216.34", 0))])
-    monkeypatch.setattr("backend.services.scraper.CURL_CFFI_AVAILABLE", True)
-    monkeypatch.setattr("backend.services.scraper.cffi_requests.get", lambda *args, **kwargs: pytest.fail("unprotected curl must not be used"))
     monkeypatch.setattr(scraper.safe_client, "get", lambda *args, **kwargs: CapturedResponse())
-    monkeypatch.setattr(scraper.session, "get", lambda *args, **kwargs: pytest.fail("unprotected requests must not be used"))
     job = scraper.scrape_url("https://ca.indeed.com/viewjob?jk=d721d1b5ad371161&from=shareddesktop_copy")
     assert "Software Engineering" in job.title
     assert "Java" in job.raw_text

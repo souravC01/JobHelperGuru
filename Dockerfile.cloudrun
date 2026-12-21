@@ -4,17 +4,20 @@ WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    gcc \
-    libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
+COPY requirements/ ./requirements/
 
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./backend/
 
-RUN mkdir -p /app/data/uploads
+RUN useradd --create-home --shell /bin/bash appuser \
+    && mkdir -p /app/data/uploads \
+    && chown -R appuser:appuser /app
+
+USER appuser
 
 ENV PORT=8080
 ENV PYTHONUNBUFFERED=1

@@ -1,4 +1,3 @@
-import os
 import bcrypt
 import jwt
 from datetime import datetime, timedelta, timezone
@@ -8,14 +7,8 @@ JWT_ALGORITHM = "HS256"
 
 
 def _get_jwt_secret() -> str:
-    raw = os.getenv("JWT_SECRET_KEY")
-    if raw and raw.strip():
-        return raw.strip()
-    try:
-        from backend.config import load_config
-        return load_config().jwt_secret_key
-    except Exception:
-        return "fallback-jwt-secret-key-that-is-at-least-32-chars-long"
+    from backend.config import load_config
+    return load_config().jwt_secret_key
 
 
 def hash_password(password: str) -> str:
@@ -52,8 +45,9 @@ def create_access_token(
 
 
 def decode_access_token(token: str) -> Optional[dict]:
+    secret = _get_jwt_secret()
     try:
-        payload = jwt.decode(token, _get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(token, secret, algorithms=[JWT_ALGORITHM])
         return payload
-    except Exception:
+    except jwt.PyJWTError:
         return None

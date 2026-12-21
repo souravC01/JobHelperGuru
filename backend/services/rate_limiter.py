@@ -37,9 +37,10 @@ class RateLimiter:
             except Exception:
                 pass
 
-        with self._lock:
-            if self.storage.is_postgres:
-                with self.storage._get_cursor() as cursor:
+        if self.storage.is_postgres:
+            with self.storage._get_cursor() as cursor:
+                row = None
+                for _ in range(3):
                     cursor.execute(
                         """
                         INSERT INTO rate_limits (bucket, subject, count, reset_at)
@@ -53,29 +54,35 @@ class RateLimiter:
                         (bucket, subject),
                     )
                     row = cursor.fetchone()
-                    r = dict(row)
-                    count = int(r["count"])
-                    reset_at = float(r["reset_at"])
+                    if row is not None:
+                        break
+                if row is None:
+                    # Fail closed with a short retry delay if concurrent cleanup repeatedly deletes the row.
+                    return False, 0, 1.0
+                r = dict(row)
+                count = int(r["count"])
+                reset_at = float(r["reset_at"])
 
-                    if count == 0 or now >= reset_at:
-                        new_reset_at = now + window_seconds
-                        cursor.execute(
-                            "UPDATE rate_limits SET count = 1, reset_at = %s WHERE bucket = %s AND subject = %s",
-                            (new_reset_at, bucket, subject),
-                        )
-                        return True, max(0, limit - 1), 0.0
+                if count == 0 or now >= reset_at:
+                    new_reset_at = now + window_seconds
+                    cursor.execute(
+                        "UPDATE rate_limits SET count = 1, reset_at = %s WHERE bucket = %s AND subject = %s",
+                        (new_reset_at, bucket, subject),
+                    )
+                    return True, max(0, limit - 1), 0.0
 
-                    if count < limit:
-                        new_count = count + 1
-                        cursor.execute(
-                            "UPDATE rate_limits SET count = %s WHERE bucket = %s AND subject = %s",
-                            (new_count, bucket, subject),
-                        )
-                        return True, max(0, limit - new_count), 0.0
-                    else:
-                        retry_after = max(1.0, reset_at - now)
-                        return False, 0, retry_after
-            else:
+                if count < limit:
+                    new_count = count + 1
+                    cursor.execute(
+                        "UPDATE rate_limits SET count = %s WHERE bucket = %s AND subject = %s",
+                        (new_count, bucket, subject),
+                    )
+                    return True, max(0, limit - new_count), 0.0
+                else:
+                    retry_after = max(1.0, reset_at - now)
+                    return False, 0, retry_after
+        else:
+            with self._lock:
                 with self.storage._get_immediate_cursor() as cursor:
                     cursor.execute(
                         "SELECT count, reset_at FROM rate_limits WHERE bucket = ? AND subject = ?",
@@ -127,14 +134,11 @@ class RateLimiter:
 def get_client_ip(request: Request, trust_proxy_headers: bool = False) -> str:
     """Returns the remote client IP safely."""
     if trust_proxy_headers:
-        render_client_ip = request.headers.get("render-proxy-client-ip")
-        if render_client_ip and render_client_ip.strip():
-            return render_client_ip.strip()
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
-            first_ip = forwarded.split(",")[0].strip()
-            if first_ip:
-                return first_ip
+            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+            if parts:
+                return parts[-1]
     if request.client and request.client.host:
         return request.client.host
     return "127.0.0.1"

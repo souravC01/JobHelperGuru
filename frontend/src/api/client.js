@@ -76,17 +76,6 @@ async function parseApiError(res, defaultMsg) {
   return err;
 }
 
-export async function authFetchWithRetry(url, options = {}, maxRetries = 1) {
-  const res = await authFetch(url, options);
-  if (res.status === 429 && maxRetries > 0) {
-    const retryHeader = res.headers?.get?.('Retry-After');
-    const delaySec = Math.min(Math.max(parseInt(retryHeader || '1', 10), 1), 10);
-    await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
-    return authFetchWithRetry(url, options, maxRetries - 1);
-  }
-  return res;
-}
-
 
 // --- Auth APIs ---
 export async function registerUser({ email, password, name }) {
@@ -485,12 +474,6 @@ export async function createProviderProfile(profile) {
     body: JSON.stringify(profile),
   });
   if (!res.ok) throw new Error('Failed to create provider profile');
-  return res.json();
-}
-
-export async function getProviderProfile(id) {
-  const res = await authFetch(`${API_BASE}/settings/profiles/${id}`);
-  if (!res.ok) throw new Error('Failed to load provider profile');
   return res.json();
 }
 

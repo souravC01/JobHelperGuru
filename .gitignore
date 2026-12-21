@@ -2,12 +2,21 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.ruff_cache/
+.venv/
+.superpowers/
 *.db
 data/
 node_modules/
 dist/
 .env
+.env.*
+!.env.example
+!.env.production.example
 .DS_Store
 scratch/
 docs/superpowers/
 gha-creds-*.json
+
+# Local, authorized benchmark documents and review records
+tests/fixtures/matching/private-*.json

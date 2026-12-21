@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import re
 from typing import List, Optional, Dict, Any
@@ -19,7 +20,7 @@ from backend.services.heuristic_parser import (
     extract_experience_required,
     extract_employer_grad_criteria,
 )
-from backend.services.skill_matching import contains_skill, match_skills
+from backend.services.skill_matching import contains_skill
 
 
 def extract_json_from_llm_response(text: str) -> Any:
@@ -69,7 +70,7 @@ def extract_raw_content_from_response(resp: Any) -> str:
     if not reasoning and hasattr(message, "model_extra") and isinstance(message.model_extra, dict):
         reasoning = message.model_extra.get("reasoning_content")
 
-    val = content if (content is not None) else (reasoning if reasoning is not None else "")
+    val = content if (content is not None and content != "") else (reasoning if reasoning is not None else "")
     return str(val).strip()
 
 
@@ -179,6 +180,7 @@ class AIEngine:
             is_ai_request=True,
         )
         validate_destination_url(self.api_base_url, policy, resolve_addresses=False)
+        http_client = None
         try:
             import httpx2
             from backend.services.pinned_transport import PinnedTransport
@@ -186,14 +188,27 @@ class AIEngine:
             return OpenAI(base_url=self.api_base_url, api_key=self.api_key, timeout=30.0,
                           max_retries=0, http_client=http_client)
         except Exception as e:
+            if http_client is not None:
+                http_client.close()
             raise RuntimeError(f"Could not initialize AI Client for {self.model_name}: {str(e)}") from e
+
+    @contextmanager
+    def _client_scope(self):
+        client = self._get_client()
+        try:
+            yield client
+        finally:
+            if client is not None:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     # --- 1. Job Analysis ---
     def analyze_job(self, text: str, source_url: str = "") -> JobAnalysisResult:
-        client = self._get_client()
-        if client:
-            try:
-                system_prompt = """
+        with self._client_scope() as client:
+            if client:
+                try:
+                    system_prompt = """
 You are an expert ATS and technical recruiter parser.
 Extract all key details from the following job description and return strict, valid JSON with this exact schema:
 {
@@ -213,38 +228,38 @@ Extract all key details from the following job description and return strict, va
 }
 Do not wrap in markdown quotes. Return only raw JSON.
 """
-                resp = client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": f"Source URL: {source_url}\n\nJob Description:\n{text[:6000]}"},
-                    ],
-                    temperature=0.1,
-                )
-                raw_content = extract_raw_content_from_response(resp)
-                data = extract_json_from_llm_response(raw_content)
-                # Sanitize skills from non-skills (e.g. New Grad, Degree, etc.)
-                data["required_skills"] = filter_skills(data.get("required_skills", []))
-                data["preferred_skills"] = filter_skills(data.get("preferred_skills", []))
-                data["tech_stack"] = filter_skills(data.get("tech_stack", []))
-                data["ats_keywords"] = filter_skills(data.get("ats_keywords", []))
+                    resp = client.chat.completions.create(
+                        model=self.model_name,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": f"Source URL: {source_url}\n\nJob Description:\n{text[:6000]}"},
+                        ],
+                        temperature=0.1,
+                    )
+                    raw_content = extract_raw_content_from_response(resp)
+                    data = extract_json_from_llm_response(raw_content)
+                    # Sanitize skills from non-skills (e.g. New Grad, Degree, etc.)
+                    data["required_skills"] = filter_skills(data.get("required_skills", []))
+                    data["preferred_skills"] = filter_skills(data.get("preferred_skills", []))
+                    data["tech_stack"] = filter_skills(data.get("tech_stack", []))
+                    data["ats_keywords"] = filter_skills(data.get("ats_keywords", []))
 
-                is_ng = bool(re.search(r"\b(new grad|new graduate|recent grad|recent graduate|university graduate|class of (?:20\d{2})|fresh graduate)\b", text, re.I))
-                data["is_new_grad_role"] = data.get("is_new_grad_role", is_ng)
-                if data["is_new_grad_role"]:
-                    data["new_grad_criteria"] = extract_employer_grad_criteria(text)
+                    is_ng = bool(re.search(r"\b(new grad|new graduate|recent grad|recent graduate|university graduate|class of (?:20\d{2})|fresh graduate)\b", text, re.I))
+                    data["is_new_grad_role"] = data.get("is_new_grad_role", is_ng)
+                    if data["is_new_grad_role"]:
+                        data["new_grad_criteria"] = extract_employer_grad_criteria(text)
 
-                # Enrich and normalize experience_required
-                exp_req = data.get("experience_required")
-                if not exp_req or exp_req.strip().lower() in ("not specified", "unknown", "n/a", "none"):
-                    data["experience_required"] = extract_experience_required(text, is_new_grad=data["is_new_grad_role"])
-                elif data["is_new_grad_role"] and "grad" in exp_req.lower():
-                    data["experience_required"] = "New Grad"
+                    # Enrich and normalize experience_required
+                    exp_req = data.get("experience_required")
+                    if not exp_req or exp_req.strip().lower() in ("not specified", "unknown", "n/a", "none"):
+                        data["experience_required"] = extract_experience_required(text, is_new_grad=data["is_new_grad_role"])
+                    elif data["is_new_grad_role"] and "grad" in exp_req.lower():
+                        data["experience_required"] = "New Grad"
 
-                return JobAnalysisResult(**data)
-            except Exception as e:
-                # Do NOT automatically fallback when user explicitly configured an API key!
-                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+                    return JobAnalysisResult(**data)
+                except Exception as e:
+                    # Do NOT automatically fallback when user explicitly configured an API key!
+                    raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
         # Heuristic fallback
         return self.heuristic.analyze_job_text(text)
@@ -254,12 +269,12 @@ Do not wrap in markdown quotes. Return only raw JSON.
         if not resumes:
             return []
 
-        client = self._get_client()
         ranked_list: List[RankedResume] = []
 
-        if client and len(resumes) > 0:
-            try:
-                system_prompt = """
+        with self._client_scope() as client:
+            if client and len(resumes) > 0:
+                try:
+                    system_prompt = """
 You are an expert technical recruiter and ATS matcher.
 Given a target job and multiple candidate resumes, evaluate each resume's fit.
 Score each resume from 0 to 100 based on required skills and ATS keywords.
@@ -276,54 +291,54 @@ Return strict JSON:
   }
 ]
 """
-                resumes_payload = [
-                    {"resume_id": r.id, "resume_name": r.name, "content": r.content[:3000]}
-                    for r in resumes
-                ]
-                job_payload = {
-                    "title": job.title,
-                    "company": job.company,
-                    "required_skills": job.required_skills,
-                    "ats_keywords": job.ats_keywords[:15],
-                    "tech_stack": job.tech_stack[:15],
-                }
-                resp = client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": f"Target Job:\n{json.dumps(job_payload)}\n\nResumes:\n{json.dumps(resumes_payload)}"},
-                    ],
-                    temperature=0.2,
-                )
-                raw_content = extract_raw_content_from_response(resp)
-                ai_evals = extract_json_from_llm_response(raw_content)
-
-                eval_map = {item["resume_id"]: item for item in ai_evals}
-                for r in resumes:
-                    ev = eval_map.get(r.id, {})
-                    eligibility = self.heuristic.check_new_grad_eligibility(
-                        r.content, employer_criteria=job.new_grad_criteria
+                    resumes_payload = [
+                        {"resume_id": r.id, "resume_name": r.name, "content": r.content[:3000]}
+                        for r in resumes
+                    ]
+                    job_payload = {
+                        "title": job.title,
+                        "company": job.company,
+                        "required_skills": job.required_skills,
+                        "ats_keywords": job.ats_keywords[:15],
+                        "tech_stack": job.tech_stack[:15],
+                    }
+                    resp = client.chat.completions.create(
+                        model=self.model_name,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": f"Target Job:\n{json.dumps(job_payload)}\n\nResumes:\n{json.dumps(resumes_payload)}"},
+                        ],
+                        temperature=0.2,
                     )
-                    matched_kws = filter_skills(ev.get("matched_keywords", []))
-                    missing_kws = filter_skills(ev.get("missing_keywords", []))
+                    raw_content = extract_raw_content_from_response(resp)
+                    ai_evals = extract_json_from_llm_response(raw_content)
 
-                    ranked_list.append(
-                        RankedResume(
-                            resume_id=r.id,
-                            resume_name=r.name,
-                            match_score=ev.get("match_score", 50),
-                            matched_keywords=matched_kws,
-                            missing_keywords=missing_kws,
-                            fit_summary=ev.get("fit_summary", ""),
-                            is_best_fit=False,
-                            is_new_grad_role=job.is_new_grad_role,
-                            new_grad_eligible=eligibility["eligible"] if job.is_new_grad_role else None,
-                            graduation_status=eligibility["status"],
-                            graduation_date=eligibility["grad_date"],
+                    eval_map = {item["resume_id"]: item for item in ai_evals}
+                    for r in resumes:
+                        ev = eval_map.get(r.id, {})
+                        eligibility = self.heuristic.check_new_grad_eligibility(
+                            r.content, employer_criteria=job.new_grad_criteria
                         )
-                    )
-            except Exception as e:
-                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+                        matched_kws = filter_skills(ev.get("matched_keywords", []))
+                        missing_kws = filter_skills(ev.get("missing_keywords", []))
+
+                        ranked_list.append(
+                            RankedResume(
+                                resume_id=r.id,
+                                resume_name=r.name,
+                                match_score=ev.get("match_score", 50),
+                                matched_keywords=matched_kws,
+                                missing_keywords=missing_kws,
+                                fit_summary=ev.get("fit_summary", ""),
+                                is_best_fit=False,
+                                is_new_grad_role=job.is_new_grad_role,
+                                new_grad_eligible=eligibility["eligible"] if job.is_new_grad_role else None,
+                                graduation_status=eligibility["status"],
+                                graduation_date=eligibility["grad_date"],
+                            )
+                        )
+                except Exception as e:
+                    raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
         if not ranked_list:
             # Heuristic ranking
@@ -487,22 +502,22 @@ Return strict JSON:
         is_project = (request.section_type == "project")
         target_section_bullets = project_bullets if is_project else work_bullets
 
-        client = self._get_client()
-        if client:
-            try:
-                section_instructions = (
-                    "CRITICAL REQUIREMENT: The user specifically requested a PROJECT bullet point.\n"
-                    "You MUST ONLY select an existing PROJECT from the Candidate's Projects section to modify/replace.\n"
-                    "DO NOT select a job, employment, or work history bullet point!\n"
-                    "If the candidate's resume does not list any projects, set target_project_name='Recommended New Project: Cloud Architecture Project' and original_bullet_to_replace='Add as a new bullet point under your Projects section.'"
-                    if is_project
-                    else
-                    "CRITICAL REQUIREMENT: The user specifically requested a WORK HISTORY bullet point.\n"
-                    "You MUST ONLY select a professional employment or role entry from the Candidate's Work Experience to modify/replace.\n"
-                    "DO NOT select a personal or academic project!"
-                )
+        with self._client_scope() as client:
+            if client:
+                try:
+                    section_instructions = (
+                        "CRITICAL REQUIREMENT: The user specifically requested a PROJECT bullet point.\n"
+                        "You MUST ONLY select an existing PROJECT from the Candidate's Projects section to modify/replace.\n"
+                        "DO NOT select a job, employment, or work history bullet point!\n"
+                        "If the candidate's resume does not list any projects, set target_project_name='Recommended New Project: Cloud Architecture Project' and original_bullet_to_replace='Add as a new bullet point under your Projects section.'"
+                        if is_project
+                        else
+                        "CRITICAL REQUIREMENT: The user specifically requested a WORK HISTORY bullet point.\n"
+                        "You MUST ONLY select a professional employment or role entry from the Candidate's Work Experience to modify/replace.\n"
+                        "DO NOT select a personal or academic project!"
+                    )
 
-                system_prompt = f"""
+                    system_prompt = f"""
 You are the BulletSkill optimizer strictly following Resume Guide 2.0.
 Core Framework: WHAT/Keywords + HOW it was used + RESULT and/or REASON.
 Rules:
@@ -562,8 +577,8 @@ Return strict JSON with this exact schema:
   }}
 }}
 """
-                bullets_context_str = json.dumps(target_section_bullets if target_section_bullets else [{"section": "None", "bullet": "No existing section found"}])
-                user_msg = f"""
+                    bullets_context_str = json.dumps(target_section_bullets if target_section_bullets else [{"section": "None", "bullet": "No existing section found"}])
+                    user_msg = f"""
 Target Job Title: {request.target_job_title}
 Section Type: {request.section_type}
 Target Keywords: {primary_kw}
@@ -574,63 +589,63 @@ Candidate Full Resume Context:
 {raw_evidence[:2500]}
 Claim Status: {claim_status.value}
 """
-                resp = client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    temperature=0.3,
-                )
-                raw_content = extract_raw_content_from_response(resp)
-                data = extract_json_from_llm_response(raw_content)
+                    resp = client.chat.completions.create(
+                        model=self.model_name,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        temperature=0.3,
+                    )
+                    raw_content = extract_raw_content_from_response(resp)
+                    data = extract_json_from_llm_response(raw_content)
 
-                def_proj = target_section_bullets[0]["section"] if target_section_bullets else (f"Recommended New {'Project' if is_project else 'Role'}: {request.target_job_title}")
-                def_bullet = target_section_bullets[0]["bullet"] if target_section_bullets else f"Add as a new bullet point under your {'Projects' if is_project else 'Work History'} section."
+                    def_proj = target_section_bullets[0]["section"] if target_section_bullets else (f"Recommended New {'Project' if is_project else 'Role'}: {request.target_job_title}")
+                    def_bullet = target_section_bullets[0]["bullet"] if target_section_bullets else f"Add as a new bullet point under your {'Projects' if is_project else 'Work History'} section."
 
-                raw_alts = data.get("alternatives", [])
-                processed_alts = []
-                for alt_dict in raw_alts:
-                    alt = BulletAlternative(**alt_dict)
-                    if not is_verified:
-                        alt.claim_status = claim_status
-                        alt.requires_confirmation = True
-                        if not alt.assumption:
-                            alt.assumption = assumption
-                    # Check for unverified numeric or percentage claims
-                    metric_matches = re.findall(r"\b\d+(?:\.\d+)?%|\b\d+x\b|\b\d{2,}\b", alt.bullet)
-                    has_unverified_metric = False
-                    for m_val in metric_matches:
-                        if m_val.lower() not in evidence_blob and m_val.lower() not in existing_blob:
-                            has_unverified_metric = True
-                            break
-                    if has_unverified_metric:
-                        if alt.claim_status == ClaimStatus.VERIFIED:
-                            alt.claim_status = ClaimStatus.UNVERIFIED_METRIC
-                        alt.requires_confirmation = True
-                        if not alt.assumption:
-                            alt.assumption = "Requires user to supply supported metric"
-                    processed_alts.append(alt)
+                    raw_alts = data.get("alternatives", [])
+                    processed_alts = []
+                    for alt_dict in raw_alts:
+                        alt = BulletAlternative(**alt_dict)
+                        if not is_verified:
+                            alt.claim_status = claim_status
+                            alt.requires_confirmation = True
+                            if not alt.assumption:
+                                alt.assumption = assumption
+                        # Check for unverified numeric or percentage claims
+                        metric_matches = re.findall(r"\b\d+(?:\.\d+)?%|\b\d+x\b|\b\d{2,}\b", alt.bullet)
+                        has_unverified_metric = False
+                        for m_val in metric_matches:
+                            if m_val.lower() not in evidence_blob and m_val.lower() not in existing_blob:
+                                has_unverified_metric = True
+                                break
+                        if has_unverified_metric:
+                            if alt.claim_status == ClaimStatus.VERIFIED:
+                                alt.claim_status = ClaimStatus.UNVERIFIED_METRIC
+                            alt.requires_confirmation = True
+                            if not alt.assumption:
+                                alt.assumption = "Requires user to supply supported metric"
+                        processed_alts.append(alt)
 
-                any_unconfirmed = requires_confirmation or any(a.requires_confirmation for a in processed_alts)
+                    any_unconfirmed = requires_confirmation or any(a.requires_confirmation for a in processed_alts)
 
-                return BulletOptimizationResponse(
-                    status="rewritten" if (is_verified and not any_unconfirmed) else "suggested",
-                    target_keyword=primary_kw,
-                    target_keywords=keywords,
-                    claim_status=claim_status if is_verified else ClaimStatus.UNVERIFIED_SKILL,
-                    selected_bullet_index=0,
-                    alternatives=processed_alts,
-                    requires_confirmation=any_unconfirmed,
-                    warning=warning,
-                    validation=data.get("validation", {}),
-                    target_project_name=data.get("target_project_name") or def_proj,
-                    original_bullet_to_replace=data.get("original_bullet_to_replace") or def_bullet,
-                    replacement_rationale=data.get("replacement_rationale") or f"Upgrading this bullet incorporates {primary_kw} where core architecture is evaluated.",
-                    available_resume_bullets=target_section_bullets,
-                )
-            except Exception as e:
-                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+                    return BulletOptimizationResponse(
+                        status="rewritten" if (is_verified and not any_unconfirmed) else "suggested",
+                        target_keyword=primary_kw,
+                        target_keywords=keywords,
+                        claim_status=claim_status if is_verified else ClaimStatus.UNVERIFIED_SKILL,
+                        selected_bullet_index=0,
+                        alternatives=processed_alts,
+                        requires_confirmation=any_unconfirmed,
+                        warning=warning,
+                        validation=data.get("validation", {}),
+                        target_project_name=data.get("target_project_name") or def_proj,
+                        original_bullet_to_replace=data.get("original_bullet_to_replace") or def_bullet,
+                        replacement_rationale=data.get("replacement_rationale") or f"Upgrading this bullet incorporates {primary_kw} where core architecture is evaluated.",
+                        available_resume_bullets=target_section_bullets,
+                    )
+                except Exception as e:
+                    raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
         # Offline template generation following Bulletskill.md
         kw = primary_kw
@@ -751,10 +766,10 @@ Claim Status: {claim_status.value}
     ) -> OutreachResponse:
         has_content = bool(resume.content and resume.content.strip())
         resolved_candidate_name = (candidate_name or "").strip() or "Candidate"
-        client = self._get_client()
-        if client:
-            try:
-                system_prompt = """You are an executive career strategist and technical recruiter.
+        with self._client_scope() as client:
+            if client:
+                try:
+                    system_prompt = """You are an executive career strategist and technical recruiter.
 Write a highly customized, compelling 3-paragraph cover letter and a concise LinkedIn connection note based on the candidate's resume and target job description.
 
 CRITICAL FORMATTING RULES:
@@ -775,29 +790,29 @@ Return strict JSON:
   "cover_letter_pitch": "Dear Hiring Team at [Company],\n\n[Paragraph 1]\n\n[Paragraph 2]\n\n[Paragraph 3]\n\nSincerely,\n[Name]",
   "connection_note": "Concise LinkedIn recruiter note (<300 characters)"
 }"""
-                resp = client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": f"Company: {job.company}\nRole: {job.title}\nJob Skills: {', '.join(job.required_skills)}\nCandidate Name: {resolved_candidate_name}\n\nCandidate Resume:\n{resume.content[:2500] if has_content else '[Resume content is empty]'}"},
-                    ],
-                    temperature=0.4,
-                )
-                raw = extract_raw_content_from_response(resp)
-                data = extract_json_from_llm_response(raw)
+                    resp = client.chat.completions.create(
+                        model=self.model_name,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": f"Company: {job.company}\nRole: {job.title}\nJob Skills: {', '.join(job.required_skills)}\nCandidate Name: {resolved_candidate_name}\n\nCandidate Resume:\n{resume.content[:2500] if has_content else '[Resume content is empty]'}"},
+                        ],
+                        temperature=0.4,
+                    )
+                    raw = extract_raw_content_from_response(resp)
+                    data = extract_json_from_llm_response(raw)
 
-                raw_pitch = data.get("cover_letter_pitch", "")
-                pitch = ensure_three_paragraph_cover_letter(raw_pitch, job, resume, candidate_name=resolved_candidate_name)
-                note = sanitize_dashes(data.get("connection_note", "")).strip()
-                subject = sanitize_dashes(data.get("subject_line", f"Application: {job.title} - {resolved_candidate_name}")).strip()
+                    raw_pitch = data.get("cover_letter_pitch", "")
+                    pitch = ensure_three_paragraph_cover_letter(raw_pitch, job, resume, candidate_name=resolved_candidate_name)
+                    note = sanitize_dashes(data.get("connection_note", "")).strip()
+                    subject = sanitize_dashes(data.get("subject_line", f"Application: {job.title} - {resolved_candidate_name}")).strip()
 
-                return OutreachResponse(
-                    subject_line=subject,
-                    cover_letter_pitch=pitch,
-                    connection_note=note,
-                )
-            except Exception as e:
-                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+                    return OutreachResponse(
+                        subject_line=subject,
+                        cover_letter_pitch=pitch,
+                        connection_note=note,
+                    )
+                except Exception as e:
+                    raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
         # Offline fallback pitch
         skills_str = ", ".join(job.required_skills[:3]) if job.required_skills else "software engineering"

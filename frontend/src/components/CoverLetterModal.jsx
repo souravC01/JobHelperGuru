@@ -15,6 +15,7 @@ export default function CoverLetterModal({
   const [downloadingDocx, setDownloadingDocx] = useState(false);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
+  const [copiedSubject, setCopiedSubject] = useState(false);
   const [copiedPitch, setCopiedPitch] = useState(false);
   const [copiedNote, setCopiedNote] = useState(false);
 
@@ -62,7 +63,10 @@ export default function CoverLetterModal({
 
   const handleCopy = (text, type) => {
     navigator.clipboard.writeText(text);
-    if (type === 'pitch') {
+    if (type === 'subject') {
+      setCopiedSubject(true);
+      setTimeout(() => setCopiedSubject(false), 2000);
+    } else if (type === 'pitch') {
       setCopiedPitch(true);
       setTimeout(() => setCopiedPitch(false), 2000);
     } else {
@@ -153,9 +157,19 @@ export default function CoverLetterModal({
                 </span>
                 <button
                   onClick={() => handleCopy(data.subject_line, 'subject')}
-                  className="text-[11px] text-[#0a66c2] hover:underline font-semibold"
+                  className="text-[11px] text-[#0a66c2] hover:underline font-semibold flex items-center gap-1"
                 >
-                  Copy Subject
+                  {copiedSubject ? (
+                    <>
+                      <Check size={12} className="text-[#057642]" />
+                      <span className="text-[#057642]">Copied!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={12} />
+                      <span>Copy Subject</span>
+                    </>
+                  )}
                 </button>
               </div>
               <p className="font-mono text-xs text-[#000000] bg-white p-2.5 rounded border border-[#e0e0e0]">

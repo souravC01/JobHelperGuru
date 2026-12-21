@@ -59,6 +59,12 @@ class AppConfig:
     brevo_api_key: Optional[str] = None
     brevo_sender_email: Optional[str] = None
     brevo_sender_name: Optional[str] = "JobHelperGuru"
+    demo_ai_base_url: str = "https://api.experientiallabs.ai/v1"
+    demo_ai_model: str = "gpt-6-luna"
+    demo_ai_api_key: str = ""
+    demo_ai_backup_base_url: str = "https://api.tokenrouter.com/v1"
+    demo_ai_backup_model: str = "deepseek/deepseek-v4.1-flash-1214-free"
+    demo_ai_backup_api_key: str = ""
 
 
 
@@ -111,8 +117,8 @@ def load_config() -> AppConfig:
     if trust_proxies_env is not None:
         trust_proxies = trust_proxies_env.strip().lower() in ("true", "1", "yes")
     else:
-        # Auto-enable in production or when running on Render/cloud platforms
-        trust_proxies = (raw_mode == "production") or bool(os.getenv("RENDER"))
+        # Auto-enable in production
+        trust_proxies = raw_mode == "production"
 
     # SMTP configuration
     smtp_host = os.getenv("SMTP_HOST")
@@ -125,6 +131,14 @@ def load_config() -> AppConfig:
     brevo_api_key = os.getenv("BREVO_API_KEY")
     brevo_sender_email = os.getenv("BREVO_SENDER_EMAIL")
     brevo_sender_name = os.getenv("BREVO_SENDER_NAME") or "JobHelperGuru"
+
+    # Server-side Demo AI provider chain
+    demo_ai_base_url = (os.getenv("DEMO_AI_BASE_URL") or "").strip() or "https://api.experientiallabs.ai/v1"
+    demo_ai_model = (os.getenv("DEMO_AI_MODEL") or "").strip() or "gpt-6-luna"
+    demo_ai_api_key = (os.getenv("DEMO_AI_API_KEY") or "").strip()
+    demo_ai_backup_base_url = (os.getenv("DEMO_AI_BACKUP_BASE_URL") or "").strip() or "https://api.tokenrouter.com/v1"
+    demo_ai_backup_model = (os.getenv("DEMO_AI_BACKUP_MODEL") or "").strip() or "deepseek/deepseek-v4.1-flash-1214-free"
+    demo_ai_backup_api_key = (os.getenv("DEMO_AI_BACKUP_API_KEY") or "").strip()
 
     if raw_mode == "production":
         jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip()
@@ -161,12 +175,18 @@ def load_config() -> AppConfig:
             brevo_api_key=brevo_api_key,
             brevo_sender_email=brevo_sender_email,
             brevo_sender_name=brevo_sender_name,
+            demo_ai_base_url=demo_ai_base_url,
+            demo_ai_model=demo_ai_model,
+            demo_ai_api_key=demo_ai_api_key,
+            demo_ai_backup_base_url=demo_ai_backup_base_url,
+            demo_ai_backup_model=demo_ai_backup_model,
+            demo_ai_backup_api_key=demo_ai_backup_api_key,
         )
 
     elif raw_mode == "local":
         local_secrets = _get_or_create_local_secrets(os.getenv("LOCAL_SECRETS_DIR"))
-        jwt_key = os.getenv("JWT_SECRET_KEY") or local_secrets["jwt_secret_key"]
-        enc_key = os.getenv("SETTINGS_ENCRYPTION_KEY") or os.getenv("SECRET_KEY") or local_secrets["encryption_secret"]
+        jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip() or local_secrets["jwt_secret_key"]
+        enc_key = (os.getenv("SETTINGS_ENCRYPTION_KEY") or os.getenv("SECRET_KEY") or "").strip() or local_secrets["encryption_secret"]
 
         return AppConfig(
             app_mode="local",
@@ -186,11 +206,17 @@ def load_config() -> AppConfig:
             brevo_api_key=brevo_api_key,
             brevo_sender_email=brevo_sender_email,
             brevo_sender_name=brevo_sender_name,
+            demo_ai_base_url=demo_ai_base_url,
+            demo_ai_model=demo_ai_model,
+            demo_ai_api_key=demo_ai_api_key,
+            demo_ai_backup_base_url=demo_ai_backup_base_url,
+            demo_ai_backup_model=demo_ai_backup_model,
+            demo_ai_backup_api_key=demo_ai_backup_api_key,
         )
 
     else:  # test mode
-        jwt_key = os.getenv("JWT_SECRET_KEY") or "test-jwt-secret-key-for-automated-tests-32chars"
-        enc_key = os.getenv("SETTINGS_ENCRYPTION_KEY") or "test-enc-secret-key-for-automated-tests-32chars"
+        jwt_key = (os.getenv("JWT_SECRET_KEY") or "").strip() or "test-jwt-secret-key-for-automated-tests-32chars"
+        enc_key = (os.getenv("SETTINGS_ENCRYPTION_KEY") or "").strip() or "test-enc-secret-key-for-automated-tests-32chars"
 
         return AppConfig(
             app_mode="test",
@@ -210,6 +236,12 @@ def load_config() -> AppConfig:
             brevo_api_key=brevo_api_key,
             brevo_sender_email=brevo_sender_email,
             brevo_sender_name=brevo_sender_name,
+            demo_ai_base_url=demo_ai_base_url,
+            demo_ai_model=demo_ai_model,
+            demo_ai_api_key=demo_ai_api_key,
+            demo_ai_backup_base_url=demo_ai_backup_base_url,
+            demo_ai_backup_model=demo_ai_backup_model,
+            demo_ai_backup_api_key=demo_ai_backup_api_key,
         )
 
 

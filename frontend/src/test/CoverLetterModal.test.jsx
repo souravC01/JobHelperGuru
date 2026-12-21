@@ -138,4 +138,33 @@ describe('CoverLetterModal 3-paragraph format and docx/pdf download', () => {
       subject_line: mockOutreachData.subject_line,
     })
   })
+
+  it('tracks Subject copy state independently from LinkedIn Note copy state', async () => {
+    const writeText = vi.fn().mockResolvedValue()
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+    apiClient.generateOutreach.mockResolvedValue(mockOutreachData)
+
+    render(
+      <CoverLetterModal
+        isOpen={true}
+        onClose={vi.fn()}
+        currentJob={mockJob}
+        selectedResume={mockResume}
+        currentUser={mockUser}
+      />
+    )
+
+    const copySubjectBtn = await screen.findByRole('button', { name: /Copy Subject/i })
+    const copyNoteBtn = screen.getByRole('button', { name: /Copy Note/i })
+
+    fireEvent.click(copySubjectBtn)
+
+    expect(writeText).toHaveBeenCalledWith(mockOutreachData.subject_line)
+    expect(copySubjectBtn).toHaveTextContent('Copied!')
+    expect(copyNoteBtn).toHaveTextContent('Copy Note')
+    expect(copyNoteBtn).not.toHaveTextContent('Copied!')
+  })
 })
