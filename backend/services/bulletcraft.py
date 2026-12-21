@@ -211,7 +211,7 @@ def _build_canonical_tech_catalog() -> Tuple[
 PLACEHOLDER_METRIC_RE = re.compile(
     r"(?<!\w)\[\s*(?:"
     r"[~$]{0,2}(?:[XYZN]{1,4}(?:[.,/-][XYZN]{1,4})*|\#|\?)"
-    r"(?:%|(?:\+|x|ms|sec|min|hrs|hr|rps|qps|kb|mb|gb|tb|s|m|k|b)\b)?"
+    r"(?:%|\+|(?:x|ms|sec|min|hrs|hr|rps|qps|kb|mb|gb|tb|s|m|k|b)\b)?"
     r"(?:\s+[^\]]{1,24})?"
     r"|%(?:\s+[^\]]{1,24})?"
     r"|(?:exact\s+)?(?:number|num|metric|percent|percentage|count|amount|value|placeholder|tbd|todo)"

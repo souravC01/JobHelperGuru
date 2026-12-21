@@ -1066,6 +1066,10 @@ def test_fix_round_1_placeholders_number_units_oauth_and_parent_implications():
         "Drove [% reduction] in errors",
         "Improved speed by [e.g., 20%]",
         "Processed [exact count] records",
+        "Scaled across [X+] clusters",
+        "Mentored [N+] engineers",
+        "Delivered [?+] releases",
+        "Built platform with [N+ years] uptime",
     ]
     for sample in positive_placeholders:
         assert has_unfilled_placeholder(sample) is True, f"Missed placeholder: {sample}"
