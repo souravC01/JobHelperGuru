@@ -18,7 +18,12 @@ from backend.models_vault import (
     VaultView,
 )
 from backend.routers.auth import get_current_user
-from backend.services.document_parser import BlockRef, _is_heading_text, extract_structured_blocks
+from backend.services.document_parser import (
+    BlockRef,
+    _is_heading_text,
+    extract_structured_blocks,
+    normalize_safe_http_url,
+)
 from backend.services.rate_limiter import RateLimiter
 from backend.services.vault_assistant import (
     VaultAssistantRequest,
@@ -37,7 +42,7 @@ router = APIRouter(prefix="/api/vault", tags=["vault"])
 ALLOWED_VAULT_EXTENSIONS = frozenset({".pdf", ".docx", ".txt", ".md", ".rtf"})
 MAX_VAULT_FILE_BYTES = 10 * 1024 * 1024
 MAX_USER_STORAGE_BYTES = 50 * 1024 * 1024
-_FORBIDDEN_URL_SCHEMES = ("javascript:", "data:", "vbscript:")
+MAX_RUN_ALL_BATCHES = 10
 _CONTACT_FIELDS = (
     "full_name",
     "phone",
@@ -103,15 +108,19 @@ def _require_configured_ai_engine(user_id: str) -> Any:
     return ai
 
 
-def _reject_unsafe_url(value: Optional[str], field_name: str) -> None:
-    if not value:
-        return
-    normalized = "".join(ch for ch in value.lower() if ord(ch) > 32)
-    if normalized.startswith(_FORBIDDEN_URL_SCHEMES):
+def _validate_optional_http_url(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    safe = normalize_safe_http_url(stripped)
+    if safe is None:
         raise HTTPException(
             status_code=400,
-            detail=f"Disallowed URL scheme in {field_name}.",
+            detail="Invalid URL: only http and https URLs are allowed.",
         )
+    return safe
 
 
 def _merge_blank_contact_fields(
@@ -340,17 +349,21 @@ def import_source(
     try:
         batch_result = ingest_service.ingest_next_batch(current_user.id, source_id, blocks, ai)
         if run_all:
+            batches_run = 1
             entries_created = int(batch_result.get("entries_created", 0))
             claims_imported = int(batch_result.get("claims_imported", 0))
             omitted_claims = int(batch_result.get("omitted_claims", 0))
             while (
-                batch_result.get("import_status") == "in_progress"
+                batches_run < MAX_RUN_ALL_BATCHES
+                and batch_result.get("import_status") == "in_progress"
                 and batch_result.get("completed_batches", 0) < batch_result.get("total_batches", 0)
             ):
+                _check_vault_ai_rate_limit(storage, current_user.id)
                 prev_completed = batch_result["completed_batches"]
                 batch_result = ingest_service.ingest_next_batch(
                     current_user.id, source_id, blocks, ai
                 )
+                batches_run += 1
                 entries_created += int(batch_result.get("entries_created", 0))
                 claims_imported += int(batch_result.get("claims_imported", 0))
                 omitted_claims += int(batch_result.get("omitted_claims", 0))
@@ -359,6 +372,8 @@ def import_source(
             batch_result["entries_created"] = entries_created
             batch_result["claims_imported"] = claims_imported
             batch_result["omitted_claims"] = omitted_claims
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -383,8 +398,13 @@ def update_contact(
     profile: VaultContactProfile,
     current_user: User = Depends(get_current_user),
 ):
+    url_updates: Dict[str, str] = {}
     for field_name in _CONTACT_URL_FIELDS:
-        _reject_unsafe_url(getattr(profile, field_name, ""), field_name)
+        validated = _validate_optional_http_url(getattr(profile, field_name, ""))
+        if validated is not None:
+            url_updates[field_name] = validated
+    if url_updates:
+        profile = profile.model_copy(update=url_updates)
     storage = _get_storage()
     return storage.vault.upsert_contact_profile(current_user.id, profile)
 
@@ -425,7 +445,8 @@ def create_entry(
     entry: VaultEntryCreate,
     current_user: User = Depends(get_current_user),
 ):
-    _reject_unsafe_url(entry.project_url, "project_url")
+    validated_url = _validate_optional_http_url(entry.project_url)
+    entry = entry.model_copy(update={"project_url": validated_url or ""})
     storage = _get_storage()
     try:
         return storage.vault.create_entry(current_user.id, entry)
@@ -439,7 +460,9 @@ def update_entry(
     updates: VaultEntryUpdate,
     current_user: User = Depends(get_current_user),
 ):
-    _reject_unsafe_url(updates.project_url, "project_url")
+    if "project_url" in updates.model_fields_set and updates.project_url is not None:
+        validated_url = _validate_optional_http_url(updates.project_url)
+        updates = updates.model_copy(update={"project_url": validated_url})
     storage = _get_storage()
     try:
         updated = storage.vault.update_entry(current_user.id, entry_id, updates)

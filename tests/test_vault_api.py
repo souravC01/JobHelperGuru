@@ -447,12 +447,34 @@ def test_full_two_resume_vault_lifecycle(two_users, monkeypatch):
     assert contact_upd.status_code == 200
     assert contact_upd.json()["work_authorization"] == "US Citizen"
 
-    bad_contact = client.put(
-        "/api/vault/contact",
+    for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "ftp://example.com/a", "//evil.example"):
+        bad_contact = client.put(
+            "/api/vault/contact",
+            headers=alpha,
+            json={"portfolio_url": bad_url},
+        )
+        assert bad_contact.status_code == 400, f"Expected 400 for contact URL {bad_url}"
+
+        bad_entry = client.post(
+            "/api/vault/entries",
+            headers=alpha,
+            json={"kind": "project", "title": "Bad URL Project", "project_url": bad_url},
+        )
+        assert bad_entry.status_code == 400, f"Expected 400 for entry URL {bad_url}"
+
+    good_proj = client.post(
+        "/api/vault/entries",
         headers=alpha,
-        json={"portfolio_url": "javascript:alert(1)"},
+        json={"kind": "project", "title": "Good Project", "project_url": "https://good.example.dev"},
     )
-    assert bad_contact.status_code == 400
+    assert good_proj.status_code == 200
+    bad_patch_entry = client.patch(
+        f"/api/vault/entries/{good_proj.json()['id']}",
+        headers=alpha,
+        json={"project_url": "file:///etc/passwd"},
+    )
+    assert bad_patch_entry.status_code == 400
+    assert client.delete(f"/api/vault/entries/{good_proj.json()['id']}", headers=alpha).status_code == 200
 
     # Assistant endpoint applies grounded mutation, rejects ungrounded one, strips PII
     asst = client.post(
@@ -470,7 +492,8 @@ def test_full_two_resume_vault_lifecycle(two_users, monkeypatch):
 
     # Delete source 1 cleans up underlying object storage blob & attachment, keeps facts
     att_id = body1["source"]["attachment_id"]
-    att = main.storage.get_attachment(att_id, user_id=main.storage.get_user_by_email("alpha@example.test")["id"])
+    alpha_user_id = main.storage.get_user_by_email("alpha@example.test")["id"]
+    att = main.storage.get_attachment(att_id, user_id=alpha_user_id)
     assert att is not None
     obj_key = att.object_key
     assert main.object_storage.get_file(obj_key) is not None
@@ -478,11 +501,18 @@ def test_full_two_resume_vault_lifecycle(two_users, monkeypatch):
     del_src = client.delete(f"/api/vault/sources/{source1_id}", headers=alpha)
     assert del_src.status_code == 200
     assert main.object_storage.get_file(obj_key) is None
+    assert main.storage.get_attachment(att_id, user_id=alpha_user_id) is None
     assert client.delete(f"/api/vault/sources/{source1_id}", headers=alpha).status_code == 404
     remaining_sources = client.get("/api/vault/sources", headers=alpha).json()
     assert [s["id"] for s in remaining_sources] == [source2_id]
     final_vault = client.get("/api/vault", headers=alpha).json()
-    assert any(f["kind"] == "skill" for f in final_vault["standalone_facts"])
+    standalone_skill_values = [
+        alt["value_text"]
+        for f in final_vault["standalone_facts"]
+        if f["kind"] == "skill"
+        for alt in f["alternatives"]
+    ]
+    assert "PostgreSQL" in standalone_skill_values
 
 
 def test_vault_auth_and_multi_tenant_isolation(two_users, monkeypatch):
@@ -735,3 +765,153 @@ def test_vault_upload_validation_quota_and_rollback(two_users, monkeypatch):
     del_fail = client.delete(f"/api/vault/sources/{keep_id}", headers=alpha)
     assert del_fail.status_code == 503
     assert len(client.get("/api/vault/sources", headers=alpha).json()) == 1
+
+
+def test_vault_run_all_multi_batch_aggregation_rate_limit_and_cap(two_users, monkeypatch):
+    client, alpha, _ = two_users
+    alpha_user = main.storage.get_user_by_email("alpha@example.test")
+
+    class _MultiBatchStubAI:
+        api_key = "test-byok-key"
+        model_name = "stub-multibatch-model"
+
+        def __init__(self):
+            self.calls = 0
+
+        def extract_vault_facts(self, payload):
+            self.calls += 1
+            blocks = payload["blocks"]
+            entries = []
+            claims = []
+            for b in blocks:
+                if b["text"].startswith("Engineer "):
+                    entries.append({
+                        "kind": "work",
+                        "title": b["text"],
+                        "organization": "MultiCo",
+                        "heading_block_indices": [b["index"]],
+                    })
+                    ref_idx = len(entries) - 1
+                    claims.append({
+                        "entry_ref_index": ref_idx,
+                        "kind": "bullet",
+                        "value_text": f"Delivered milestone {b['index']} at MultiCo",
+                        "block_index": b["index"],
+                        "quote_text": b["text"],
+                    })
+                elif b["text"].startswith("Delivered "):
+                    claims.append({
+                        "entry_ref_index": None,
+                        "kind": "skill",
+                        "value_text": b["text"],
+                        "block_index": b["index"],
+                        "quote_text": b["text"],
+                    })
+                else:
+                    # Hallucinated claim to exercise omitted_claims summation across batches
+                    claims.append({
+                        "entry_ref_index": None,
+                        "kind": "skill",
+                        "value_text": "InventedSkill",
+                        "block_index": b["index"],
+                        "quote_text": "Not present in block",
+                    })
+            return {"entries": entries, "claims": claims}
+
+    stub_ai = _MultiBatchStubAI()
+    monkeypatch.setattr(main, "get_ai_engine", lambda user_id=None: stub_ai)
+
+    # 1. Two-batch source (10 lines -> 8 + 2 blocks) imported directly via run_all=true
+    two_batch_lines = [
+        "EXPERIENCE",
+        "Engineer Alpha | MultiCo",
+        "Delivered Python",
+        "Filler line 1",
+        "Filler line 2",
+        "Filler line 3",
+        "Filler line 4",
+        "Filler line 5",
+        "Engineer Beta | MultiCo",
+        "Delivered Rust",
+    ]
+    up2 = client.post(
+        "/api/vault/sources",
+        headers=alpha,
+        files={"file": ("two_batch.txt", io.BytesIO("\n".join(two_batch_lines).encode("utf-8")), "text/plain")},
+    )
+    assert up2.status_code == 200, up2.text
+    src2_id = up2.json()["source"]["id"]
+    assert up2.json()["source"]["total_batches"] == 2
+
+    res2 = client.post(f"/api/vault/sources/{src2_id}/import?run_all=true", headers=alpha)
+    assert res2.status_code == 200, res2.text
+    body2 = res2.json()
+    assert stub_ai.calls == 2
+    assert body2["source"]["import_status"] == "imported"
+    assert body2["source"]["completed_batches"] == 2
+    # Batch 1: 1 entry, 1 valid claim, 7 omitted (6 fillers + Role Alpha's unquoted claim);
+    # Batch 2: 1 entry, 1 valid claim, 1 omitted (Role Beta's unquoted claim)
+    assert body2["batch_result"]["entries_created"] == 2
+    assert body2["batch_result"]["claims_imported"] == 2
+    assert body2["batch_result"]["omitted_claims"] == 8
+
+    # Verify 2 rate-limit tokens were consumed (28 remaining of 30)
+    limiter = RateLimiter(main.storage)
+    for _ in range(28):
+        allowed, _, _ = limiter.check("user_ai_ops", alpha_user["id"], limit=30, window_seconds=60)
+        assert allowed is True
+    allowed_31, _, _ = limiter.check("user_ai_ops", alpha_user["id"], limit=30, window_seconds=60)
+    assert allowed_31 is False
+
+    # Clear rate limits and test mid-run_all 429 propagation (not converted to 502)
+    with main.storage._get_cursor() as cursor:
+        cursor.execute(
+            main.storage._format_sql("DELETE FROM rate_limits WHERE subject = ?"),
+            (alpha_user["id"],),
+        )
+    for _ in range(29):
+        allowed, _, _ = limiter.check("user_ai_ops", alpha_user["id"], limit=30, window_seconds=60)
+        assert allowed is True
+
+    up_rl = client.post(
+        "/api/vault/sources",
+        headers=alpha,
+        files={"file": ("rl_two_batch.txt", io.BytesIO("\n".join(two_batch_lines).encode("utf-8")), "text/plain")},
+    )
+    assert up_rl.status_code == 200
+    rl_src_id = up_rl.json()["source"]["id"]
+    rl_res = client.post(f"/api/vault/sources/{rl_src_id}/import?run_all=true", headers=alpha)
+    assert rl_res.status_code == 429
+    assert "retry-after" in {k.lower() for k in rl_res.headers.keys()}
+    rl_sources = {s["id"]: s for s in client.get("/api/vault/sources", headers=alpha).json()}
+    assert rl_sources[rl_src_id]["import_status"] == "in_progress"
+    assert rl_sources[rl_src_id]["completed_batches"] == 1
+
+    # 2. Batch cap (MAX_RUN_ALL_BATCHES = 10) on an 11-batch source (88 lines)
+    with main.storage._get_cursor() as cursor:
+        cursor.execute(
+            main.storage._format_sql("DELETE FROM rate_limits WHERE subject = ?"),
+            (alpha_user["id"],),
+        )
+    big_lines = [f"Skill item {i}" for i in range(88)]
+    up11 = client.post(
+        "/api/vault/sources",
+        headers=alpha,
+        files={"file": ("eleven_batches.txt", io.BytesIO("\n".join(big_lines).encode("utf-8")), "text/plain")},
+    )
+    assert up11.status_code == 200
+    src11_id = up11.json()["source"]["id"]
+    assert up11.json()["source"]["total_batches"] == 11
+
+    stub_ai.calls = 0
+    cap_res = client.post(f"/api/vault/sources/{src11_id}/import?run_all=true", headers=alpha)
+    assert cap_res.status_code == 200, cap_res.text
+    assert stub_ai.calls == 10
+    assert cap_res.json()["source"]["import_status"] == "in_progress"
+    assert cap_res.json()["source"]["completed_batches"] == 10
+
+    finish_res = client.post(f"/api/vault/sources/{src11_id}/import?run_all=true", headers=alpha)
+    assert finish_res.status_code == 200, finish_res.text
+    assert stub_ai.calls == 11
+    assert finish_res.json()["source"]["import_status"] == "imported"
+    assert finish_res.json()["source"]["completed_batches"] == 11
