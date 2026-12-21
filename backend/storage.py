@@ -1051,47 +1051,6 @@ class StorageService:
 
             return None
 
-    def deduplicate_existing_applications(self, user_id: Optional[str] = None):
-        """Removes existing duplicate applications scoped per user, preserving the most recently updated record."""
-        with self._get_cursor() as cursor:
-            if user_id:
-                cursor.execute(
-                    self._format_sql("SELECT id, company, role, url, updated_at, user_id FROM applications WHERE user_id = ? ORDER BY updated_at DESC"),
-                    (user_id,),
-                )
-            else:
-                cursor.execute("SELECT id, company, role, url, updated_at, user_id FROM applications ORDER BY updated_at DESC")
-            rows = cursor.fetchall()
-            seen_urls = set()
-            seen_roles = set()
-            ids_to_delete = []
-
-            for row in rows:
-                u_id = str(row["user_id"] or "global")
-                clean_url = (row["url"] or "").strip().rstrip("/")
-                comp_role_key = f"{u_id}:::{row['company'].strip().lower()}:::{row['role'].strip().lower()}"
-                url_key = f"{u_id}:::{clean_url}" if clean_url and clean_url != "manual_paste" else None
-
-                is_dup = False
-                if url_key and url_key in seen_urls:
-                    is_dup = True
-                if comp_role_key in seen_roles:
-                    is_dup = True
-
-                if is_dup:
-                    ids_to_delete.append(row["id"])
-                else:
-                    if url_key:
-                        seen_urls.add(url_key)
-                    seen_roles.add(comp_role_key)
-
-            if ids_to_delete:
-                placeholders = ",".join("?" for _ in ids_to_delete)
-                cursor.execute(
-                    self._format_sql(f"DELETE FROM applications WHERE id IN ({placeholders})"),
-                    ids_to_delete,
-                )
-
     def add_application(self, app_data: ApplicationCreate, user_id: Optional[str] = None) -> Application:
         # Check if this application already exists in the pipeline for this user
         existing = self.find_existing_application(app_data.url, app_data.company, app_data.role, user_id=user_id)
@@ -1797,48 +1756,3 @@ class StorageService:
 
         return True
 
-    def migrate_from_sqlite(self, sqlite_path: str = "data/tracker.db"):
-        """Migrates records from a local SQLite database into the current PostgreSQL database."""
-        if not self.is_postgres or not Path(sqlite_path).exists():
-            return
-        local_sqlite = StorageService(db_path=sqlite_path, force_sqlite=True)
-        # 1. Migrate resumes
-        for r in local_sqlite.get_resumes():
-            if not self.get_resume(r.id):
-                with self._get_cursor() as cursor:
-                    cursor.execute(
-                        self._format_sql(
-                            "INSERT INTO resumes (id, name, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)"
-                        ),
-                        (r.id, r.name, r.content, r.created_at, r.updated_at),
-                    )
-
-        # 2. Migrate applications
-        for app in local_sqlite.get_applications():
-            if not self.get_application(app.id):
-                app_create = ApplicationCreate(
-                    company=app.company,
-                    role=app.role,
-                    status=app.status,
-                    location=app.location,
-                    salary=app.salary,
-                    url=app.url,
-                    required_skills=app.required_skills,
-                    ats_keywords=app.ats_keywords,
-                    application_date=app.application_date,
-                    follow_up_date=app.follow_up_date,
-                    notes=app.notes,
-                    best_resume_id=app.best_resume_id,
-                )
-                self.add_application(app_create)
-
-        # 3. Migrate settings
-        local_settings = local_sqlite.get_settings()
-        self.update_settings(SettingsUpdate(
-            api_base_url=local_settings.api_base_url,
-            api_key=local_settings.api_key,
-            model_name=local_settings.model_name,
-            default_follow_up_days=local_settings.default_follow_up_days,
-            saved_keys=local_settings.saved_keys,
-            use_offline_mode=local_settings.use_offline_mode,
-        ))

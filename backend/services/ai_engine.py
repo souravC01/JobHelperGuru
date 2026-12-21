@@ -19,7 +19,7 @@ from backend.services.heuristic_parser import (
     extract_experience_required,
     extract_employer_grad_criteria,
 )
-from backend.services.skill_matching import contains_skill, match_skills
+from backend.services.skill_matching import contains_skill
 
 
 def extract_json_from_llm_response(text: str) -> Any:

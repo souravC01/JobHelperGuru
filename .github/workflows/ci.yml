@@ -105,6 +105,9 @@ jobs:
           print('Zero em-dash compliance verified across application code.')
           "
 
+      - name: Run Ruff lint checks
+        run: python -m ruff check --select E9,F63,F7,F82 backend tests
+
       - name: Run Pytest test suite
         env:
           JWT_SECRET_KEY: "ci_test_jwt_secret_key_minimum_32_characters_long_for_security"
@@ -147,13 +150,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-
-      - name: Build container image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: false
-          tags: jobhelperguru:ci-test
 
       - name: Build Cloud Run container image
         uses: docker/build-push-action@v5
