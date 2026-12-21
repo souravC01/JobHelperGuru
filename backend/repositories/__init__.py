@@ -8,6 +8,7 @@ from backend.repositories.base import (
 from backend.repositories.resumes import ResumesRepository
 from backend.repositories.settings import SettingsRepository
 from backend.repositories.users import UsersRepository
+from backend.repositories.vault import VaultRepository
 
 __all__ = [
     "TRACKING_QUERY_PARAMS",
@@ -18,4 +19,5 @@ __all__ = [
     "ApplicationsRepository",
     "SettingsRepository",
     "ResumesRepository",
+    "VaultRepository",
 ]

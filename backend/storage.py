@@ -25,6 +25,7 @@ from backend.repositories import (  # noqa: E402
     ResumesRepository,
     SettingsRepository,
     UsersRepository,
+    VaultRepository,
     canonical_posting_url,
 )
 
@@ -52,6 +53,7 @@ class StorageService:
         self.settings_repo = SettingsRepository(self.engine)
         self.applications = ApplicationsRepository(self.engine, settings_repo=self.settings_repo)
         self.resumes_repo = ResumesRepository(self.engine)
+        self.vault = VaultRepository(self.engine)
 
     @property
     def is_postgres(self) -> bool:
