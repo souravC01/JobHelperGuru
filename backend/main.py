@@ -297,6 +297,7 @@ def analyze_job(
             not job_text
             or len(job_text.strip()) < 30
             or job_text.strip().startswith("Error fetching URL:")
+            or job_text.strip().startswith("Server returned HTTP ")
             or job_text.strip().startswith("Disallowed or private URL target")
         ):
             raise HTTPException(
@@ -363,7 +364,7 @@ def analyze_job(
         lease_service.release(lease_id)
 
 
-from backend.services.document_parser import extract_text_from_file
+from backend.services.document_parser import MAX_EXTRACTED_CHARS, extract_text_from_file
 
 # --- Resumes ---
 @app.get("/api/resumes", response_model=List[Resume])
@@ -432,10 +433,10 @@ def upload_resume_file(
             )
 
         if content_override and content_override.strip():
-            if len(content_override) > 100_000:
+            if len(content_override) > MAX_EXTRACTED_CHARS:
                 raise HTTPException(
                     status_code=422,
-                    detail="Resume content exceeds maximum limit of 100,000 characters.",
+                    detail=f"Resume content exceeds maximum limit of {MAX_EXTRACTED_CHARS:,} characters.",
                 )
             final_content = content_override.strip()
         else:
@@ -606,6 +607,11 @@ def update_resume(
     req: ResumeUpdate,
     current_user: User = Depends(get_current_user),
 ):
+    if req.content is not None and len(req.content) > MAX_EXTRACTED_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Resume text exceeds {MAX_EXTRACTED_CHARS:,} characters.",
+        )
     updated = storage.update_resume(
         resume_id,
         name=req.name,
@@ -867,15 +873,15 @@ def test_ai(req: SettingsUpdate, current_user: User = Depends(get_current_user))
             api_key=api_key,
             model_name=req.model_name or "nvidia/nemotron-4-340b-instruct",
         )
-        client = ai._get_client()
-        if not client or not ai.api_key:
-            return {"success": False, "message": "No API key configured. App will use offline heuristic NLP."}
+        with ai._client_scope() as client:
+            if not client or not ai.api_key:
+                return {"success": False, "message": "No API key configured. App will use offline heuristic NLP."}
 
-        resp = client.chat.completions.create(
-            model=ai.model_name,
-            messages=[{"role": "user", "content": "Ping. Respond with 'pong'"}],
-            max_tokens=100,
-        )
+            resp = client.chat.completions.create(
+                model=ai.model_name,
+                messages=[{"role": "user", "content": "Ping. Respond with 'pong'"}],
+                max_tokens=100,
+            )
         content = extract_raw_content_from_response(resp)
         response_preview = f" Response: {content}" if content else ""
         return {

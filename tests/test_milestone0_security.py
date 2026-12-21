@@ -284,3 +284,138 @@ def test_rate_limiter_postgres_does_not_hold_python_lock():
     assert retry_after == 0.0
     assert lock_was_held_during_query
     assert not any(lock_was_held_during_query)
+
+
+def test_analyze_job_rejects_http_error_text_without_calling_ai(client, monkeypatch):
+    from backend import main as backend_main
+    from backend.models import ScrapedJob
+    from backend.services.ai_engine import AIEngine
+
+    def fake_scrape_url(url, timeout=15):
+        return ScrapedJob(
+            title="",
+            raw_text="Server returned HTTP 403. Please paste the job description text directly.",
+            source_url=url,
+        )
+
+    def fail_ai(self, text, source_url=""):
+        raise AssertionError("AI must not be called on scraper HTTP errors")
+
+    monkeypatch.setattr(backend_main.scraper, "scrape_url", fake_scrape_url)
+    monkeypatch.setattr(AIEngine, "analyze_job", fail_ai)
+
+    res = client.post("/api/jobs/analyze", json={"url": "https://example.com/job"})
+    assert res.status_code == 400, res.text
+
+
+def test_add_application_applied_returns_auto_computed_dates(client):
+    import re
+    from backend import main as backend_main
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "app-dates-test@example.test",
+            "name": "Dates Tester",
+            "password": "TestPassword123!",
+        },
+    )
+    assert reg.status_code == 200, reg.text
+    token = reg.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res = client.post(
+        "/api/applications",
+        headers=headers,
+        json={"company": "Acme", "role": "SWE", "status": "Applied"},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", body["application_date"] or "")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", body["follow_up_date"] or "")
+
+    stored = backend_main.storage.get_application(body["id"], user_id=reg.json()["user"]["id"])
+    assert stored is not None
+    assert body["application_date"] == stored.application_date
+    assert body["follow_up_date"] == stored.follow_up_date
+
+
+def test_patch_resume_enforces_max_extracted_chars(client):
+    from backend.services.document_parser import MAX_EXTRACTED_CHARS
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "patch-limit-test@example.test",
+            "name": "Patch Limit Tester",
+            "password": "TestPassword123!",
+        },
+    )
+    assert reg.status_code == 200, reg.text
+    headers = {"Authorization": f"Bearer {reg.json()['token']}"}
+
+    create_res = client.post(
+        "/api/resumes",
+        headers=headers,
+        json={"name": "Small Resume", "content": "Python developer"},
+    )
+    assert create_res.status_code == 200, create_res.text
+    resume_id = create_res.json()["id"]
+
+    patch_res = client.patch(
+        f"/api/resumes/{resume_id}",
+        headers=headers,
+        json={"content": "a" * (MAX_EXTRACTED_CHARS + 1)},
+    )
+    assert patch_res.status_code == 400, patch_res.text
+
+
+def test_extract_raw_content_handles_empty_string_with_reasoning():
+    from unittest.mock import MagicMock
+    from backend.services.ai_engine import extract_raw_content_from_response
+
+    msg = MagicMock(content="", reasoning_content='{"ok": true}', model_extra={})
+    resp = MagicMock(choices=[MagicMock(message=msg)])
+    assert extract_raw_content_from_response(resp) == '{"ok": true}'
+
+
+def test_scraper_passes_browser_headers_and_extracts_once(monkeypatch):
+    import socket
+    from backend.services.scraper import ScraperService
+
+    scraper = ScraperService()
+    captured_headers = {}
+    json_ld_calls = 0
+
+    class FakeResponse:
+        status_code = 200
+        text = (
+            "<html><head><title>Backend Engineer</title></head>"
+            "<body><h1>Backend Engineer</h1>"
+            "<p>Build reliable backend services with Python, FastAPI, PostgreSQL, and Docker in a collaborative engineering environment.</p>"
+            "</body></html>"
+        )
+
+    def fake_get(url, *args, **kwargs):
+        captured_headers.update(kwargs.get("headers") or {})
+        return FakeResponse()
+
+    orig_json_ld = scraper._try_extract_json_ld
+
+    def spy_json_ld(html, source_url=""):
+        nonlocal json_ld_calls
+        json_ld_calls += 1
+        return orig_json_ld(html, source_url=source_url)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr(scraper.safe_client, "get", fake_get)
+    monkeypatch.setattr(scraper, "_try_extract_json_ld", spy_json_ld)
+
+    job = scraper.scrape_url("https://example.com/job")
+    assert "Backend Engineer" in job.title
+    assert json_ld_calls == 1
+    assert "Mozilla/5.0" in captured_headers.get("User-Agent", "")

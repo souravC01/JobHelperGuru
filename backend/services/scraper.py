@@ -2,18 +2,9 @@ import re
 import json
 import urllib.parse
 from urllib.parse import urlparse
-import ipaddress
-import socket
 from typing import Optional
-import requests
 from bs4 import BeautifulSoup
 import trafilatura
-
-try:
-    from curl_cffi import requests as cffi_requests
-    CURL_CFFI_AVAILABLE = True
-except ImportError:
-    CURL_CFFI_AVAILABLE = False
 
 from backend.models import ScrapedJob
 from backend.services.outbound_http import SafeHttpClient, OutboundPolicy, validate_destination_url, SSRFBlockedError
@@ -33,9 +24,8 @@ def is_safe_url(url: str) -> bool:
 
 class ScraperService:
     def __init__(self):
-        self.session = requests.Session()
         self.safe_client = SafeHttpClient()
-        self.session.headers.update({
+        self.browser_headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -47,7 +37,7 @@ class ScraperService:
             "Sec-Fetch-Mode": "navigate",
             "Sec-Fetch-Site": "none",
             "Sec-Fetch-User": "?1",
-        })
+        }
 
     def scrape_url(self, url: str, timeout: int = 15) -> ScrapedJob:
         from backend.services.outbound_http import outbound_budget
@@ -56,7 +46,7 @@ class ScraperService:
 
     def _scrape_url(self, url: str, timeout: int = 15) -> ScrapedJob:
         clean_url = url.strip()
-        if not clean_url.startswith("http://") and not clean_url.startswith("https://"):
+        if "://" not in clean_url:
             clean_url = "https://" + clean_url
 
         if not is_safe_url(clean_url):
@@ -73,6 +63,7 @@ class ScraperService:
             try:
                 resp = self.safe_client.get(
                     clean_url,
+                    headers=self.browser_headers,
                     policy=OutboundPolicy(is_scraping_request=True),
                     timeout=timeout,
                 )
@@ -121,7 +112,7 @@ class ScraperService:
             if json_ld_job and len(json_ld_job.raw_text.strip()) > 50:
                 return json_ld_job
 
-            return self.extract_from_html(html, source_url=clean_url)
+            return self.extract_from_html(html, source_url=clean_url, skip_structured=True)
         except Exception as e:
             # If fetch fails (e.g. anti-bot or 403), return error info in raw_text so user knows
             return ScrapedJob(
@@ -132,19 +123,20 @@ class ScraperService:
                 source_url=clean_url,
             )
 
-    def extract_from_html(self, html: str, source_url: str = "") -> ScrapedJob:
-        if source_url:
-            embedded_job = self._try_fetch_embedded_ats(html, source_url=source_url)
-            if embedded_job and len(embedded_job.raw_text.strip()) > 20:
-                return embedded_job
+    def extract_from_html(self, html: str, source_url: str = "", skip_structured: bool = False) -> ScrapedJob:
+        if not skip_structured:
+            if source_url:
+                embedded_job = self._try_fetch_embedded_ats(html, source_url=source_url)
+                if embedded_job and len(embedded_job.raw_text.strip()) > 20:
+                    return embedded_job
 
-        next_job = self._try_extract_next_data(html, source_url=source_url)
-        if next_job and len(next_job.raw_text.strip()) > 50:
-            return next_job
+            next_job = self._try_extract_next_data(html, source_url=source_url)
+            if next_job and len(next_job.raw_text.strip()) > 50:
+                return next_job
 
-        json_ld_job = self._try_extract_json_ld(html, source_url=source_url)
-        if json_ld_job and len(json_ld_job.raw_text.strip()) > 50:
-            return json_ld_job
+            json_ld_job = self._try_extract_json_ld(html, source_url=source_url)
+            if json_ld_job and len(json_ld_job.raw_text.strip()) > 50:
+                return json_ld_job
 
         soup = BeautifulSoup(html, "html.parser")
 

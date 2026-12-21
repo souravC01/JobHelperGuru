@@ -41,7 +41,16 @@ def test_url_credentials_and_ambiguous_syntax_rejected():
         validate_destination_url("ftp://example.com/job", policy)
 
 
-def test_cloud_ai_policy_restricts_to_allowed_hosts():
+def test_cloud_ai_policy_restricts_to_allowed_hosts(monkeypatch):
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "api.openai.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.7.192", port))]
+        raise AssertionError(f"Unexpected live DNS lookup for {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
     policy = OutboundPolicy(
         mode="production",
         allowed_provider_hosts={"api.openai.com", "generativelanguage.googleapis.com"},

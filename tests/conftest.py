@@ -114,14 +114,6 @@ def isolate_test_process(monkeypatch, tmp_path):
 
     monkeypatch.setattr(socket.socket, "connect", blocked)
     monkeypatch.setattr(socket.socket, "connect_ex", blocked_ex)
-    if main.scraper.__class__.__module__ == "backend.services.scraper":
-        monkeypatch.setattr(
-            "backend.services.scraper.cffi_requests.get",
-            lambda *args, **kwargs: (_ for _ in ()).throw(
-                OSError("External curl transport disabled during tests")
-            ),
-            raising=False,
-        )
     yield
     storage.close()
     main.storage = previous_storage
