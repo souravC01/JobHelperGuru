@@ -850,3 +850,64 @@ Return strict JSON:
             connection_note=note,
         )
 
+    # --- 5. Candidate Fact Vault Extraction ---
+    def extract_vault_facts(self, batch_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract structured entries and verbatim-grounded claims from one resume batch."""
+        with self._client_scope() as client:
+            if not client:
+                raise RuntimeError("AI provider API key is required for vault extraction.")
+            system_prompt = (
+                "You are a strict, factual resume parser for a Candidate Fact Vault.\n"
+                "Extract ONLY facts explicitly stated in the provided resume blocks.\n"
+                "Rules:\n"
+                "- Return strict JSON only, with keys \"entries\" and \"claims\".\n"
+                "- Schema:\n"
+                "  {\"entries\": [{\"kind\": \"work|internship|project|education|certification\", "
+                "\"title\": \"...\", \"organization\": \"...\", \"location\": \"...\", "
+                "\"start_date\": \"...\", \"end_date\": \"...\", \"is_current\": false, "
+                "\"heading_block_indices\": [1, 2]}], "
+                "\"claims\": [{\"entry_ref_index\": 0 | null, \"existing_entry_id\": \"optional-id-or-null\", "
+                "\"kind\": \"bullet|skill|metric|tool|coursework\", "
+                "\"value_text\": \"...\", \"block_index\": 3, \"quote_text\": \"...\"}]}\n"
+                "- Never invent, infer, or embellish facts, metrics, skills, dates, titles, or URLs.\n"
+                "- Do NOT include raw http:// or https:// URLs in value_text.\n"
+                "- For every claim, block_index must match an exact index from the provided blocks, "
+                "and quote_text must be copied verbatim from that block.\n"
+                "- value_text must appear verbatim (case-insensitive) inside quote_text or the cited block.\n"
+                "- For two-line headers (role title on one block, company/dates on the next block), "
+                "include both block indices in heading_block_indices.\n"
+                "- If a claim continues an entry listed in existing_entries, set entry_ref_index to null "
+                "and existing_entry_id to that entry's id.\n"
+                "- Do not use unicode em-dashes or en-dashes."
+            )
+            request_kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(batch_payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 2000,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                except Exception as exc:
+                    if "response_format" not in str(exc).lower():
+                        raise
+                    fallback_kwargs = dict(request_kwargs)
+                    fallback_kwargs.pop("response_format", None)
+                    resp = client.chat.completions.create(**fallback_kwargs)
+                raw_content = extract_raw_content_from_response(resp)
+                data = extract_json_from_llm_response(raw_content)
+                if not isinstance(data, dict):
+                    raise ValueError("Vault extraction response must be a JSON object.")
+                entries = data.get("entries", [])
+                claims = data.get("claims", [])
+                if not isinstance(entries, list) or not isinstance(claims, list):
+                    raise ValueError("Vault extraction response must contain list fields 'entries' and 'claims'.")
+                return {"entries": entries, "claims": claims}
+            except Exception as e:
+                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+
