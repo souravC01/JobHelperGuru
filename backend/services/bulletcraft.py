@@ -142,6 +142,8 @@ _EVIDENCE_IMPLIES: Dict[str, Tuple[str, ...]] = {
     "Spring Security": ("Spring",),
     "ASP.NET": (".NET",),
     "GitHub Actions": ("GitHub",),
+    "Ruby on Rails": ("Ruby",),
+    "GitLab CI": ("GitLab",),
 }
 
 # Terms that collide with common English words require exact case matching.
@@ -208,11 +210,15 @@ def _build_canonical_tech_catalog() -> Tuple[
 
 PLACEHOLDER_METRIC_RE = re.compile(
     r"(?<!\w)\[\s*(?:"
-    r"[XYZN](?:\s*[-/]\s*[XYZN])?(?:[%+x])?(?:\s+[^\]]{1,20})?"
-    r"|\?[%+x]?(?:\s+[^\]]{1,16})?"
-    r"|(?:number|num|metric|percent|percentage|count|amount|value|tbd|todo)(?:\s+[^\]]{1,16})?"
-    r"|(?:insert|add|your|fill)\s+[^\]]{1,20}"
-    r"|\d+(?:\.\d+)?%?\?"
+    r"[~$]{0,2}(?:[XYZN]{1,4}(?:[.,/-][XYZN]{1,4})*|\#|\?)"
+    r"(?:%|(?:\+|x|ms|sec|min|hrs|hr|rps|qps|kb|mb|gb|tb|s|m|k|b)\b)?"
+    r"(?:\s+[^\]]{1,24})?"
+    r"|%(?:\s+[^\]]{1,24})?"
+    r"|(?:exact\s+)?(?:number|num|metric|percent|percentage|count|amount|value|placeholder|tbd|todo)"
+    r"(?:[:\s][^\]]{0,24})?"
+    r"|(?:insert|add|your|fill)\s+[^\]]{1,24}"
+    r"|e\.g\.?,?\s+[^\]]{1,24}"
+    r"|\d+(?:\.\d+)?(?:%|x|\+|ms|k|m)?\?"
     r")\s*\]",
     re.IGNORECASE,
 )
@@ -235,21 +241,105 @@ QUALIFIER_PHRASES = (
 )
 
 _POLARITY_QUALIFIERS = ("no", "not", "never", "without", "only")
-_OPPOSITE_BOUND_PAIRS = (
-    ("under", "over"),
-    ("less than", "more than"),
-    ("at most", "at least"),
+_UPPER_BOUND_QUALIFIERS = ("up to", "at most", "under", "less than")
+_LOWER_BOUND_QUALIFIERS = ("at least", "over", "more than")
+
+_DECREASE_VERB_RE = re.compile(
+    r"\b(?:reduce[ds]?|reducing|decrease[ds]?|decreasing|lower(?:ed|s|ing)?|"
+    r"cut(?:s|ting)?|drop(?:ped|s|ping)?|minimize[ds]?|minimizing|"
+    r"slash(?:ed|es|ing)?)\b",
+    re.IGNORECASE,
+)
+_INCREASE_VERB_RE = re.compile(
+    r"\b(?:increase[ds]?|increasing|raise[ds]?|raising|grew|grow(?:n|s|ing)?|"
+    r"boost(?:ed|s|ing)?|expand(?:ed|s|ing)?|double[ds]?|doubling|"
+    r"triple[ds]?|tripling)\b",
+    re.IGNORECASE,
 )
 
 NUMBER_RE = re.compile(
-    r"(?<!\w)\d+(?:[.,]\d+)*(?:%|\+|x|ms|s|m|k|b|gb|mb|tb)?(?!\w)",
+    r"(?<!\w)\$?\d+(?:[.,]\d+)*(?:%|\+|x|ms|sec|min|hrs|hr|rps|qps|kb|mb|gb|tb|s|m|k|b)?(?!\w)",
+    re.IGNORECASE,
+)
+
+_OAUTH_VERSION_RE = re.compile(r"\bOAuth\s*2(?:\.0)?\b", re.IGNORECASE)
+_VERSIONED_TECH_RE = re.compile(
+    r"\b(?:HTTP|HTTPS|TLS|SSL)/\d+(?:\.\d+)*\b"
+    r"|\b(?:HTTP|TLS|SSL|Python|Java|Vue|Angular|React|Node|PostgreSQL|MySQL|SQLite|Redis)\s+\d+(?:\.\d+)*\b",
     re.IGNORECASE,
 )
 
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9]*")
 _CLAUSE_SPLIT_RE = re.compile(
-    r"[,;/|:()\[\]]|\b(?:and|while|whereas|plus|but|then|yet)\b",
+    r"\s+-\s+|[,;/|:()\[\]]|\b(?:and|while|whereas|plus|but|then|yet)\b",
     re.IGNORECASE,
+)
+
+_GENERIC_METRIC_VERBS = frozenset(
+    {
+        "achieve",
+        "achieved",
+        "achieving",
+        "boost",
+        "boosted",
+        "boosting",
+        "build",
+        "built",
+        "building",
+        "cut",
+        "cutting",
+        "decrease",
+        "decreased",
+        "decreasing",
+        "deliver",
+        "delivered",
+        "delivering",
+        "drop",
+        "dropped",
+        "dropping",
+        "grow",
+        "grew",
+        "growing",
+        "handle",
+        "handled",
+        "handling",
+        "improve",
+        "improved",
+        "improving",
+        "increase",
+        "increased",
+        "increasing",
+        "lower",
+        "lowered",
+        "lowering",
+        "maintain",
+        "maintained",
+        "maintaining",
+        "minimize",
+        "minimized",
+        "minimizing",
+        "process",
+        "processed",
+        "processing",
+        "raise",
+        "raised",
+        "raising",
+        "reduce",
+        "reduced",
+        "reducing",
+        "scale",
+        "scaled",
+        "scaling",
+        "serve",
+        "served",
+        "serving",
+        "slash",
+        "slashed",
+        "slashing",
+        "support",
+        "supported",
+        "supporting",
+    }
 )
 
 _STOPWORDS = frozenset(
@@ -348,9 +438,10 @@ _DOTTED_TECH_RE = re.compile(
     re.IGNORECASE,
 )
 _DOTTED_ABBREV_RE = re.compile(
-    r"\b(?:e\.g\.|i\.e\.|u\.s\.|u\.k\.|ph\.d\.|b\.s\.|m\.s\.|b\.a\.|m\.a\.|vs\.|etc\.|inc\.|jr\.|sr\.|dr\.|mr\.|ms\.)",
+    r"\b(?:e\.g\.|i\.e\.|u\.s\.|u\.k\.|ph\.d\.|b\.s\.|m\.s\.|b\.a\.|m\.a\.|vs\.|etc\.|inc\.|jr\.|sr\.)",
     re.IGNORECASE,
 )
+_HONORIFIC_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr)\.")
 _DOTTED_INITIALS_RE = re.compile(r"\b(?:[A-Za-z]\.){2,}")
 _VERSION_RE = re.compile(r"\bv\d+(?:\.\d+)+\b", re.IGNORECASE)
 _DECIMAL_RE = re.compile(r"\d+(?:\.\d+)+")
@@ -380,6 +471,7 @@ def _is_multi_sentence(text: str) -> bool:
     masked = _VERSION_RE.sub(lambda m: m.group(0).replace(".", "_"), masked)
     masked = _DECIMAL_RE.sub(lambda m: m.group(0).replace(".", "_"), masked)
     masked = _DOTTED_ABBREV_RE.sub(lambda m: m.group(0).replace(".", ""), masked)
+    masked = _HONORIFIC_ABBREV_RE.sub(lambda m: m.group(0).replace(".", ""), masked)
     masked = _DOTTED_INITIALS_RE.sub(lambda m: m.group(0).replace(".", ""), masked)
     return bool(_MULTI_SENTENCE_RE.search(masked))
 
@@ -480,13 +572,54 @@ def _inflections(word: str) -> Set[str]:
     return forms
 
 
-def _extract_number_context(
+def _strip_versioned_tech_for_numbers(
+    bullet_text: str, evidence_texts: Sequence[str]
+) -> Tuple[str, List[str]]:
+    """Strip non-metric versioned tech tokens (e.g. OAuth 2.0 when OAuth is evidenced,
+    or shared Python 3 / HTTP/2 tokens) before Rule D numeric comparison."""
+    cleaned_bullet = bullet_text
+    cleaned_evidence = list(evidence_texts)
+    evidence_joined = "\n".join(cleaned_evidence)
+
+    # OAuth 2.0 / OAuth 2 is an alias of OAuth in TECH_ALIAS_FAMILIES.
+    if "OAuth" in _extract_canonical_techs(evidence_joined):
+        cleaned_bullet = _OAUTH_VERSION_RE.sub("OAuth", cleaned_bullet)
+        cleaned_evidence = [
+            _OAUTH_VERSION_RE.sub("OAuth", text) for text in cleaned_evidence
+        ]
+        evidence_joined = "\n".join(cleaned_evidence)
+
+    # Strip shared versioned tech tokens (e.g. Python 3, HTTP/2) present in both.
+    bullet_versions = {m.group(0).casefold() for m in _VERSIONED_TECH_RE.finditer(cleaned_bullet)}
+    evidence_versions = {
+        m.group(0).casefold() for m in _VERSIONED_TECH_RE.finditer(evidence_joined)
+    }
+    shared_versions = bullet_versions & evidence_versions
+    if shared_versions:
+        def _mask_shared(match: re.Match) -> str:
+            if match.group(0).casefold() in shared_versions:
+                return re.sub(r"[\d./]+", " ", match.group(0)).strip()
+            return match.group(0)
+
+        cleaned_bullet = _VERSIONED_TECH_RE.sub(_mask_shared, cleaned_bullet)
+        cleaned_evidence = [
+            _VERSIONED_TECH_RE.sub(_mask_shared, text) for text in cleaned_evidence
+        ]
+
+    return cleaned_bullet, cleaned_evidence
+
+
+def _extract_number_context_words(
     text: str,
     match: re.Match,
     all_matches: Sequence[re.Match],
     match_index: int,
-) -> Set[str]:
-    """Extract inflected non-stopword context tokens adjacent to a number within its clause."""
+) -> List[str]:
+    """Extract non-stopword context words adjacent to a number within its clause.
+
+    When two numbers share a clause with no separator, middle words are partitioned
+    disjointly (and a 1-word gap belongs exclusively to the preceding figure).
+    """
     left_limit = 0
     prev_num_end: Optional[int] = None
     if match_index > 0:
@@ -516,23 +649,34 @@ def _extract_number_context(
         w.lower() for w in _WORD_RE.findall(right_clause) if w.lower() not in _STOPWORDS
     ]
 
-    if left_hit_prev_num and left_words:
-        # Take only the portion closer to this number so adjacent numbers do not share middle words.
-        take_left = max(1, len(left_words) // 2) if len(left_words) >= 2 else 1
-        selected_left = left_words[-min(2, take_left) :]
+    if left_hit_prev_num:
+        if len(left_words) <= 1:
+            selected_left: List[str] = []
+        else:
+            take_left = min(2, len(left_words) // 2)
+            selected_left = left_words[-take_left:]
     else:
         selected_left = left_words[-2:]
 
-    if right_hit_next_num and right_words:
-        take_right = max(1, (len(right_words) + 1) // 2) if len(right_words) >= 2 else 1
-        selected_right = right_words[: min(2, take_right)]
+    if right_hit_next_num:
+        if len(right_words) == 1:
+            selected_right = right_words[:1]
+        elif len(right_words) >= 2:
+            take_right = min(2, (len(right_words) + 1) // 2)
+            selected_right = right_words[:take_right]
+        else:
+            selected_right = []
     else:
         selected_right = right_words[:2]
 
-    context: Set[str] = set()
-    for word in selected_left + selected_right:
-        context.update(_inflections(word))
-    return context
+    return selected_left + selected_right
+
+
+def _words_to_inflections(words: Sequence[str]) -> Set[str]:
+    forms: Set[str] = set()
+    for word in words:
+        forms.update(_inflections(word))
+    return forms
 
 
 def _figures_stay_with_claims(
@@ -541,7 +685,8 @@ def _figures_stay_with_claims(
     source_texts: Sequence[str],
     verified_numbers: Set[str],
 ) -> bool:
-    """Verify each verified figure keeps overlapping adjacent context with a source fact occurrence."""
+    """Verify each verified figure keeps its distinctive adjacent claim context and
+    was not swapped onto another figure's claim."""
     source_contexts: Dict[str, List[Set[str]]] = {}
     for src in source_texts:
         src_matches = list(NUMBER_RE.finditer(src))
@@ -549,22 +694,72 @@ def _figures_stay_with_claims(
             norm = _normalize_number(src_match.group(0))
             if norm not in verified_numbers:
                 continue
-            ctx = _extract_number_context(src, src_match, src_matches, idx)
-            source_contexts.setdefault(norm, []).append(ctx)
+            words = _extract_number_context_words(src, src_match, src_matches, idx)
+            source_contexts.setdefault(norm, []).append(_words_to_inflections(words))
+
+    union_by_num: Dict[str, Set[str]] = {
+        norm: set().union(*ctx_list) if ctx_list else set()
+        for norm, ctx_list in source_contexts.items()
+    }
+
+    distinct_by_num: Dict[str, List[Set[str]]] = {}
+    distinct_union_by_num: Dict[str, Set[str]] = {}
+    for norm, ctx_list in source_contexts.items():
+        other_union: Set[str] = set()
+        for other_norm, other_forms in union_by_num.items():
+            if other_norm != norm:
+                other_union.update(other_forms)
+
+        distinct_list: List[Set[str]] = []
+        for src_ctx in ctx_list:
+            distinct_ctx = src_ctx - other_union
+            # Fallback to full context only if all tokens are shared identically.
+            distinct_list.append(distinct_ctx if distinct_ctx else src_ctx)
+        distinct_by_num[norm] = distinct_list
+        distinct_union_by_num[norm] = (
+            set().union(*distinct_list) if distinct_list else set()
+        )
 
     for idx, b_match in enumerate(bullet_matches):
         norm = _normalize_number(b_match.group(0))
         if norm not in verified_numbers:
             continue
-        candidate_contexts = source_contexts.get(norm, [])
-        if not candidate_contexts:
+        candidate_full = source_contexts.get(norm, [])
+        candidate_distinct = distinct_by_num.get(norm, [])
+        if not candidate_full:
             return False
-        bullet_ctx = _extract_number_context(bullet_text, b_match, bullet_matches, idx)
         # If source has no context words at all (bare number fact), do not false-reject.
-        if any(not src_ctx for src_ctx in candidate_contexts):
+        if any(not src_ctx for src_ctx in candidate_full):
             continue
-        if not any(bullet_ctx & src_ctx for src_ctx in candidate_contexts):
+
+        bullet_words = _extract_number_context_words(
+            bullet_text, b_match, bullet_matches, idx
+        )
+        bullet_ctx = _words_to_inflections(bullet_words)
+
+        if not any(bullet_ctx & d_ctx for d_ctx in candidate_distinct):
             return False
+
+        # Reject if the bullet context matches another figure's distinctive claim
+        # tokens strictly more strongly than its own.
+        own_distinct = distinct_union_by_num[norm]
+        own_hits = sum(
+            1 for word in bullet_words if _inflections(word) & own_distinct
+        )
+        for other_norm, other_distinct in distinct_union_by_num.items():
+            if other_norm == norm:
+                continue
+            exclusive_other = other_distinct - own_distinct
+            if not exclusive_other:
+                continue
+            other_hits = sum(
+                1
+                for word in bullet_words
+                if word not in _GENERIC_METRIC_VERBS
+                and (_inflections(word) & exclusive_other)
+            )
+            if other_hits > own_hits:
+                return False
 
     return True
 
@@ -586,21 +781,25 @@ def _qualifier_polarity_changed(evidence_text: str, bullet_text: str) -> bool:
         if evidence_presence[phrase] != bullet_presence[phrase]:
             return True
 
-    for low_bound, high_bound in _OPPOSITE_BOUND_PAIRS:
-        if (
-            evidence_presence[low_bound]
-            and not bullet_presence[low_bound]
-            and bullet_presence[high_bound]
-            and not evidence_presence[high_bound]
-        ):
-            return True
-        if (
-            evidence_presence[high_bound]
-            and not bullet_presence[high_bound]
-            and bullet_presence[low_bound]
-            and not evidence_presence[low_bound]
-        ):
-            return True
+    ev_has_upper = any(evidence_presence[q] for q in _UPPER_BOUND_QUALIFIERS)
+    ev_has_lower = any(evidence_presence[q] for q in _LOWER_BOUND_QUALIFIERS)
+    bu_has_upper = any(bullet_presence[q] for q in _UPPER_BOUND_QUALIFIERS)
+    bu_has_lower = any(bullet_presence[q] for q in _LOWER_BOUND_QUALIFIERS)
+
+    if ev_has_upper and not ev_has_lower and bu_has_lower:
+        return True
+    if ev_has_lower and not ev_has_upper and bu_has_upper:
+        return True
+
+    ev_has_dec = bool(_DECREASE_VERB_RE.search(evidence_text))
+    ev_has_inc = bool(_INCREASE_VERB_RE.search(evidence_text))
+    bu_has_dec = bool(_DECREASE_VERB_RE.search(bullet_text))
+    bu_has_inc = bool(_INCREASE_VERB_RE.search(bullet_text))
+
+    if ev_has_dec and not ev_has_inc and bu_has_inc:
+        return True
+    if ev_has_inc and not ev_has_dec and bu_has_dec:
+        return True
 
     return False
 
@@ -704,13 +903,17 @@ def verify_draft_bullet(
         warnings.append("Replace placeholder metrics with verified numbers before export.")
 
     text_without_placeholders = PLACEHOLDER_METRIC_RE.sub(" ", clean_text)
-    bullet_num_matches = list(NUMBER_RE.finditer(text_without_placeholders))
+    bullet_for_nums, evidence_for_nums = _strip_versioned_tech_for_numbers(
+        text_without_placeholders, cited_texts
+    )
+    evidence_nums_combined = "\n".join(evidence_for_nums)
+    bullet_num_matches = list(NUMBER_RE.finditer(bullet_for_nums))
     bullet_nums = Counter(
         _normalize_number(match.group(0)) for match in bullet_num_matches
     )
     evidence_nums = Counter(
         _normalize_number(match.group(0))
-        for match in NUMBER_RE.finditer(evidence_combined)
+        for match in NUMBER_RE.finditer(evidence_nums_combined)
     )
 
     has_unverified_metric = bool(bullet_nums - evidence_nums)
@@ -721,9 +924,9 @@ def verify_draft_bullet(
     metric_swapped = False
     if len(verified_num_set) >= 2:
         if not _figures_stay_with_claims(
-            text_without_placeholders,
+            bullet_for_nums,
             bullet_num_matches,
-            cited_texts,
+            evidence_for_nums,
             verified_num_set,
         ):
             metric_swapped = True

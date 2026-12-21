@@ -879,3 +879,263 @@ def test_edge_cases_metric_swap_no_separator_and_one_way_implications():
     assert blocked.blocking_bullet_ids == ["b_verified_with_ph"]
     assert any("SoloApp" in r for r in blocked.reasons)
 
+
+def test_fix_round_1_metric_swap_parallel_clauses_one_word_gap_and_dash():
+    snapshot = _make_snapshot(
+        entries=[_make_entry("w1", "work", "Backend Engineer", "Acme")],
+        facts=[
+            _make_fact(
+                "f_shared_verb",
+                "Reduced latency by 40% and reduced errors by 10%.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_shared_noun",
+                "Reduced API latency by 40% and reduced API errors by 10%.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_p99_p95",
+                "Improved p99 latency by 40% and improved p95 latency by 10%.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_gap_1",
+                "Delivered 500ms latency for 99.9% uptime in production.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_gap_2",
+                "Handled 500k users with 99.9% uptime.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_dash",
+                "Achieved 500ms latency \u2013 99.9% uptime across services.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_valid_1",
+                "Cut latency by 40% and scaled to 10k users.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f_valid_2",
+                "Reduced checkout latency by 40% and lowered error rate by 10%.",
+                entry_id="w1",
+            ),
+        ],
+    )
+
+    swapped_cases = [
+        ("f_shared_verb", "Reduced latency by 10% and reduced errors by 40%."),
+        ("f_shared_noun", "Reduced API latency by 10% and reduced API errors by 40%."),
+        ("f_p99_p95", "Improved p99 latency by 10% and improved p95 latency by 40%."),
+        ("f_gap_1", "Delivered 99.9% latency for 500ms uptime in production."),
+        ("f_gap_2", "Handled 99.9% users with 500k uptime."),
+        ("f_dash", "Achieved 99.9% latency \u2013 500ms uptime across services."),
+    ]
+    for fid, swapped_text in swapped_cases:
+        res = verify_draft_bullet(
+            swapped_text, fact_ids=[fid], entry_id="w1", snapshot=snapshot
+        )
+        assert res.accepted is False, f"Expected swap rejection for: {swapped_text}"
+        assert "Metric figure was swapped away from its source claim." in res.violations
+
+    # Legitimate rewrites must STILL pass as VERIFIED
+    valid_1 = verify_draft_bullet(
+        "Cut latency by 40% while scaling to 10k users.",
+        fact_ids=["f_valid_1"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert valid_1.accepted is True
+    assert valid_1.claim_status == "VERIFIED"
+
+    valid_2 = verify_draft_bullet(
+        "Lowered checkout latency by 40% and reduced error rates by 10%.",
+        fact_ids=["f_valid_2"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert valid_2.accepted is True
+    assert valid_2.claim_status == "VERIFIED"
+
+
+def test_fix_round_1_ms_sentence_boundary_and_honorifics():
+    snapshot = _make_snapshot(
+        entries=[_make_entry("w1", "work", "Engineer", "Acme")],
+        facts=[
+            _make_fact(
+                "f1",
+                "Cut p99 latency by 50 ms using Redis caching.",
+                entry_id="w1",
+            ),
+            _make_fact(
+                "f2",
+                "Collaborated with Dr. Smith and Ms. Patel on FastAPI services.",
+                entry_id="w1",
+            ),
+        ],
+    )
+
+    # Lowercase "ms." must NOT be masked as honorific "Ms."
+    multi_ms = verify_draft_bullet(
+        "Cut p99 latency by 50 ms. Built Redis cache.",
+        fact_ids=["f1"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert multi_ms.accepted is False
+    assert "Bullet must be a single sentence." in multi_ms.violations
+
+    # Capitalized honorifics still pass single-sentence check
+    honorific_ok = verify_draft_bullet(
+        "Collaborated with Dr. Smith and Ms. Patel on FastAPI services.",
+        fact_ids=["f2"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert honorific_ok.accepted is True
+    assert honorific_ok.claim_status == "VERIFIED"
+
+
+def test_fix_round_1_cross_bound_inversions_and_directional_verb_flips():
+    snapshot = _make_snapshot(
+        entries=[_make_entry("w1", "work", "Engineer", "Acme")],
+        facts=[
+            _make_fact("f_under", "Maintained latency under 50ms.", entry_id="w1"),
+            _make_fact("f_upto", "Supported up to 10k concurrent users.", entry_id="w1"),
+            _make_fact("f_atleast", "Sustained at least 99% availability.", entry_id="w1"),
+            _make_fact("f_dec", "Reduced API latency by 40%.", entry_id="w1"),
+            _make_fact("f_inc", "Increased checkout throughput by 30%.", entry_id="w1"),
+        ],
+    )
+
+    rejected_cases = [
+        ("f_under", "Maintained latency more than 50ms."),
+        ("f_under", "Maintained latency at least 50ms."),
+        ("f_upto", "Supported over 10k concurrent users."),
+        ("f_upto", "Supported at least 10k concurrent users."),
+        ("f_atleast", "Sustained up to 99% availability."),
+        ("f_atleast", "Sustained under 99% availability."),
+        ("f_dec", "Increased API latency by 40%."),
+        ("f_inc", "Reduced checkout throughput by 30%."),
+    ]
+    for fid, bad_text in rejected_cases:
+        res = verify_draft_bullet(
+            bad_text, fact_ids=[fid], entry_id="w1", snapshot=snapshot
+        )
+        assert res.accepted is False, f"Expected polarity rejection for: {bad_text}"
+        assert "Qualifier polarity changed from cited vault facts." in res.violations
+
+    # Neutral "improved" works cleanly for both decrease and increase facts
+    dec_to_improved = verify_draft_bullet(
+        "Improved API latency by 40%.",
+        fact_ids=["f_dec"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert dec_to_improved.accepted is True
+    assert dec_to_improved.claim_status == "VERIFIED"
+
+    inc_to_improved = verify_draft_bullet(
+        "Improved checkout throughput by 30%.",
+        fact_ids=["f_inc"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert inc_to_improved.accepted is True
+    assert inc_to_improved.claim_status == "VERIFIED"
+
+
+def test_fix_round_1_placeholders_number_units_oauth_and_parent_implications():
+    positive_placeholders = [
+        "Saved [$X] annually",
+        "Generated [$X million] in revenue",
+        "Improved latency by [XX%]",
+        "Cut p99 by [Xms]",
+        "Served [Xk] users",
+        "Migrated [#] services",
+        "Onboarded [# users] monthly",
+        "Reduced time by [TBD: latency]",
+        "Delivered [placeholder] gain",
+        "Achieved [X.Y%] uptime",
+        "Handled [X,XXX] orders",
+        "Cut cost by [~X%]",
+        "Drove [% reduction] in errors",
+        "Improved speed by [e.g., 20%]",
+        "Processed [exact count] records",
+    ]
+    for sample in positive_placeholders:
+        assert has_unfilled_placeholder(sample) is True, f"Missed placeholder: {sample}"
+
+    negative_non_placeholders = [
+        "Indexed arr[i] efficiently",
+        "Fetched items[0] in O(1)",
+        "Published docs [v2] for partners",
+        "Led team [remote] across timezones",
+        "Cut latency by 40% across 12 services",
+    ]
+    for sample in negative_non_placeholders:
+        assert has_unfilled_placeholder(sample) is False, f"False-flagged: {sample}"
+
+    # NUMBER_RE currency and unit suffixes
+    assert NUMBER_RE.findall(
+        "Saved $100 at 500rps in 30sec using 400kb over 10min and 2hrs"
+    ) == ["$100", "500rps", "30sec", "400kb", "10min", "2hrs"]
+
+    snapshot = _make_snapshot(
+        entries=[_make_entry("w1", "work", "Engineer", "Acme")],
+        facts=[
+            _make_fact("f_num", "Processed 100 orders at 500rps.", entry_id="w1"),
+            _make_fact("f_oauth", "Implemented OAuth authentication flows.", entry_id="w1"),
+            _make_fact("f_py", "Built Python 3 proxy over HTTP/2 cutting latency by 40%.", entry_id="w1"),
+        ],
+    )
+
+    # "$100" != "100"
+    currency_mismatch = verify_draft_bullet(
+        "Saved $100 on order processing at 500rps.",
+        fact_ids=["f_num"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert currency_mismatch.accepted is True
+    assert currency_mismatch.claim_status == "UNVERIFIED_METRIC"
+
+    # OAuth -> OAuth 2.0 passes cleanly without Rule D / Rule E contradiction
+    oauth_res = verify_draft_bullet(
+        "Implemented OAuth 2.0 authentication flows.",
+        fact_ids=["f_oauth"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert oauth_res.accepted is True
+    assert oauth_res.claim_status == "VERIFIED"
+    assert oauth_res.unverified_tools == []
+
+    # Shared versioned tech tokens (Python 3, HTTP/2) stay consistent
+    py_http_res = verify_draft_bullet(
+        "Engineered Python 3 service using HTTP/2 to cut latency by 40%.",
+        fact_ids=["f_py"],
+        entry_id="w1",
+        snapshot=snapshot,
+    )
+    assert py_http_res.accepted is True
+    assert py_http_res.claim_status == "VERIFIED"
+
+    # One-way parent implications for Ruby on Rails -> Ruby and GitLab CI -> GitLab
+    assert (
+        detect_unverified_technologies(
+            "Built backend services with Ruby on GitLab",
+            ["Developed web app using Ruby on Rails and GitLab CI"],
+        )
+        == []
+    )
+    assert detect_unverified_technologies(
+        "Built app with Ruby on Rails and GitLab CI",
+        ["Wrote Ruby scripts hosted on GitLab"],
+    ) == ["GitLab CI", "Ruby on Rails"]
+
+
