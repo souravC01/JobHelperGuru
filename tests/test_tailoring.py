@@ -1285,3 +1285,469 @@ def test_regenerate_bullet_scopes_payload_to_entry_facts_and_handles_verified_an
     assert "Kafka" in updated_bullet.unverified_tools
     assert updated_bullet.bold_spans == ["FastAPI", "Kafka", "42%"]
 
+
+# --- 10. Fix Round 1 Regression Tests ---
+
+
+def test_regenerate_bullet_missing_fallback_fact_does_not_promote_to_verified(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_full_vault_and_posting(storage, user_a)
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, seeded["posting"].id)
+
+    # Generate work bullet with unverified Kafka (blocking export)
+    stub_ai = StubAIEngine(
+        section_handlers={
+            "work": {
+                "entries": [
+                    {
+                        "entry_id": seeded["work_entry"].id,
+                        "bullets": [
+                            {
+                                "text": "Built FastAPI microservices with Postgres and Kafka, reducing p95 API latency by 42%.",
+                                "fact_ids": [seeded["wf1"].id],
+                                "claim_status": "VERIFIED",
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+        # Rewrite cites deleted/missing fact -> accepted=False, no valid fallback fact
+        rewrite_handler={
+            "text": "Rewrote bullet with unsupported claim.",
+            "fact_ids": [seeded["wf1"].id],
+            "bold_spans": [],
+            "claim_status": "VERIFIED",
+        },
+    )
+
+    draft = service.generate_section(user_a, draft.id, "work", stub_ai)
+    original_bullet = draft.sections.work[0].bullets[0]
+    assert original_bullet.claim_status == "UNVERIFIED_SKILL"
+    assert "Kafka" in original_bullet.unverified_tools
+    assert original_bullet.user_confirmed is False
+
+    # Delete the cited vault fact so no valid fallback fact exists
+    assert storage.vault.delete_fact(user_a, seeded["wf1"].id) is True
+
+    after_regen = service.regenerate_bullet(
+        user_a,
+        draft.id,
+        original_bullet.id,
+        target_keyword="Kafka",
+        ai_engine=stub_ai,
+    )
+    preserved = after_regen.sections.work[0].bullets[0]
+    assert preserved.text == original_bullet.text
+    assert preserved.claim_status == "UNVERIFIED_SKILL"
+    assert preserved.unverified_tools == ["Kafka"]
+    assert preserved.user_confirmed is False
+    assert preserved.warning == "Rewrite rejected by verification; original bullet kept unchanged."
+
+    # Export gate must STILL block this bullet
+    detail = service.get_draft_detail(user_a, draft.id)
+    assert detail["export_readiness"].ready is False
+    assert preserved.id in detail["export_readiness"].blocking_bullet_ids
+
+
+def test_skills_lowercase_case_sensitive_bypass_and_clean_provenance(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    work_entry = storage.vault.create_entry(
+        user_a,
+        VaultEntryCreate(kind="work", title="Software Engineer", organization="Acme"),
+    )
+    prose_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=work_entry.id,
+            kind="bullet",
+            value_text="Helped the team go faster on a worker node doing R&D in spring semester.",
+        ),
+    )
+    go_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=work_entry.id,
+            kind="bullet",
+            value_text="Used Go in prod for distributed telemetry ingestion.",
+        ),
+    )
+    posting = storage.jobs.create_posting(
+        user_id=user_a,
+        raw_text="Backend Engineer building services with Go, Node.js, R, and Spring.",
+        title="Backend Engineer",
+        company="Acme",
+    )
+
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, posting.id)
+
+    # First verify against ONLY prose_fact (delete go_fact temporarily in a separate user)
+    _, _, user_b = _make_storage_and_users(tmp_path / "sub")
+    storage_b = StorageService(db_path=str(tmp_path / "sub" / "b.db"), force_sqlite=True)
+    u_b = storage_b.create_user(
+        email="b@example.test", hashed_password="pw", name="B", email_verified=True
+    )
+    we_b = storage_b.vault.create_entry(
+        u_b.id, VaultEntryCreate(kind="work", title="Engineer", organization="Org")
+    )
+    storage_b.vault.create_manual_fact(
+        u_b.id,
+        VaultFactCreate(
+            entry_id=we_b.id,
+            kind="bullet",
+            value_text="Helped the team go faster on a worker node doing R&D in spring semester.",
+        ),
+    )
+    post_b = storage_b.jobs.create_posting(
+        user_id=u_b.id,
+        raw_text="Backend Engineer building services with Go, Node.js, R, and Spring.",
+        title="Backend Engineer",
+        company="Org",
+    )
+    svc_b = TailoringService(storage_b.vault, storage_b.jobs, storage_b.tailor)
+    draft_b = svc_b.create_draft(u_b.id, post_b.id)
+    stub_bypass = StubAIEngine(
+        section_handlers={
+            "skills": {
+                "skills": [
+                    {
+                        "category": "Languages & Frameworks",
+                        "skills": ["go", "node", "r", "spring"],
+                        "fact_ids": [],
+                    }
+                ]
+            }
+        }
+    )
+    draft_b = svc_b.generate_section(u_b.id, draft_b.id, "skills", stub_bypass)
+    assert draft_b.sections.skills == []
+
+    # With go_fact present, 'Go' is accepted and ONLY cites go_fact (NOT prose_fact)
+    stub_go = StubAIEngine(
+        section_handlers={
+            "skills": {
+                "skills": [
+                    {
+                        "category": "Languages",
+                        "skills": ["Go", "node", "r", "spring"],
+                        "fact_ids": [prose_fact.id],
+                    }
+                ]
+            }
+        }
+    )
+    draft = service.generate_section(user_a, draft.id, "skills", stub_go)
+    assert len(draft.sections.skills) == 1
+    assert draft.sections.skills[0].skills == ["Go"]
+    assert draft.sections.skills[0].fact_ids == [go_fact.id]
+    assert prose_fact.id not in draft.sections.skills[0].fact_ids
+
+
+def test_skills_non_taxonomy_words_require_skill_or_tool_facts_and_ignore_llm_fact_ids(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    work_entry = storage.vault.create_entry(
+        user_a,
+        VaultEntryCreate(kind="work", title="Software Engineer", organization="Acme"),
+    )
+    bullet_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=work_entry.id,
+            kind="bullet",
+            value_text="Helped design reviews and built Python pipelines.",
+        ),
+    )
+    explicit_skill_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=None,
+            kind="skill",
+            value_text="System Design, Distributed Tracing",
+        ),
+    )
+    unrelated_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=work_entry.id,
+            kind="bullet",
+            value_text="Mentored two summer interns on documentation.",
+        ),
+    )
+    posting = storage.jobs.create_posting(
+        user_id=user_a,
+        raw_text="Senior Engineer with Python and System Design expertise.",
+        title="Senior Engineer",
+        company="Acme",
+    )
+
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, posting.id)
+
+    stub_ai = StubAIEngine(
+        section_handlers={
+            "skills": {
+                "skills": [
+                    {
+                        "category": "Core Competencies",
+                        "skills": ["Design", "System Design", "Python"],
+                        "fact_ids": [unrelated_fact.id],
+                    }
+                ]
+            }
+        }
+    )
+    draft = service.generate_section(user_a, draft.id, "skills", stub_ai)
+    assert len(draft.sections.skills) == 1
+    group = draft.sections.skills[0]
+    # 'Design' does NOT match bullet prose 'Helped design reviews.';
+    # 'System Design' DOES match explicit skill fact; 'Python' matches canonical tech in bullet_fact.
+    assert group.skills == ["System Design", "Python"]
+    assert set(group.fact_ids) == {explicit_skill_fact.id, bullet_fact.id}
+    assert unrelated_fact.id not in group.fact_ids
+
+
+def test_concurrent_edits_preserved_during_slow_generate_section_and_regenerate_bullet(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_full_vault_and_posting(storage, user_a)
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, seeded["posting"].id)
+
+    # First generate work with 2 bullets
+    init_ai = StubAIEngine(
+        section_handlers={
+            "work": {
+                "entries": [
+                    {
+                        "entry_id": seeded["work_entry"].id,
+                        "bullets": [
+                            {
+                                "text": "Built FastAPI microservices with Postgres and Redis, reducing p95 API latency by 42%.",
+                                "fact_ids": [seeded["wf1"].id],
+                                "is_summary": True,
+                            },
+                            {
+                                "text": "Automated Docker CI/CD pipelines with GitHub Actions, cutting deployment time by 60%.",
+                                "fact_ids": [seeded["wf2"].id],
+                                "is_summary": True,  # Minor #10: must be forced False on non-first bullet
+                            },
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+    draft = service.generate_section(user_a, draft.id, "work", init_ai)
+    b1_id = draft.sections.work[0].bullets[0].id
+    b2_id = draft.sections.work[0].bullets[1].id
+    assert draft.sections.work[0].bullets[0].is_summary is True
+    assert draft.sections.work[0].bullets[1].is_summary is False
+
+    # 1) Simulate concurrent inline edit to b1 while generate_section("projects") is in flight
+    def _slow_projects_handler(payload):
+        service.update_bullet(
+            user_a,
+            draft.id,
+            b1_id,
+            text="Built FastAPI microservices with Postgres and Redis, reducing p95 API latency by 45%.",
+        )
+        return {
+            "entries": [
+                {
+                    "entry_id": seeded["proj_entry"].id,
+                    "bullets": [
+                        {
+                            "text": "Engineered a Python SQL query optimizer for PostgreSQL delivering 3x faster joins.",
+                            "fact_ids": [seeded["pf1"].id],
+                        }
+                    ],
+                }
+            ]
+        }
+
+    after_proj = service.generate_section(
+        user_a,
+        draft.id,
+        "projects",
+        StubAIEngine(section_handlers={"projects": _slow_projects_handler}),
+    )
+    assert len(after_proj.sections.projects) == 1
+    assert after_proj.section_status["work"] == "complete"
+    assert after_proj.section_status["projects"] == "complete"
+    # Concurrent edit to b1 must NOT be overwritten
+    assert "45%" in after_proj.sections.work[0].bullets[0].text
+
+    # 2) Simulate concurrent edit to b2 while regenerate_bullet(b1) is in flight
+    def _slow_rewrite_handler(payload):
+        service.update_bullet(
+            user_a,
+            draft.id,
+            b2_id,
+            text="Automated Docker CI/CD pipelines with GitHub Actions, cutting deployment time by 65%.",
+        )
+        return {
+            "text": "Designed FastAPI microservices with Postgres and Redis, cutting p95 API latency by 42%.",
+            "fact_ids": [seeded["wf1"].id],
+            "bold_spans": ["FastAPI", "42%"],
+            "claim_status": "VERIFIED",
+        }
+
+    after_regen = service.regenerate_bullet(
+        user_a,
+        draft.id,
+        b1_id,
+        ai_engine=StubAIEngine(rewrite_handler=_slow_rewrite_handler),
+    )
+    assert after_regen.sections.work[0].bullets[0].text.startswith("Designed FastAPI")
+    # Concurrent edit to b2 must be preserved
+    assert "65%" in after_regen.sections.work[0].bullets[1].text
+
+    # 3) If target bullet is deleted while regenerate_bullet is in flight, raise LookupError
+    def _delete_in_flight_handler(payload):
+        service.update_bullet(user_a, draft.id, b1_id, remove=True)
+        return {
+            "text": "Designed FastAPI microservices with Postgres and Redis.",
+            "fact_ids": [seeded["wf1"].id],
+            "bold_spans": [],
+            "claim_status": "VERIFIED",
+        }
+
+    with pytest.raises(LookupError, match=b1_id):
+        service.regenerate_bullet(
+            user_a,
+            draft.id,
+            b1_id,
+            ai_engine=StubAIEngine(rewrite_handler=_delete_in_flight_handler),
+        )
+
+
+def test_freshness_clears_after_regenerating_all_completed_sections_for_vault_and_job(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    seeded = _seed_full_vault_and_posting(storage, user_a)
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, seeded["posting"].id)
+
+    stub_ai = StubAIEngine(
+        section_handlers={
+            "skills": {
+                "skills": [
+                    {"category": "Backend", "skills": ["Python", "FastAPI"], "fact_ids": []}
+                ]
+            },
+            "work": {
+                "entries": [
+                    {
+                        "entry_id": seeded["work_entry"].id,
+                        "bullets": [
+                            {
+                                "text": "Built FastAPI microservices with Postgres and Redis, reducing p95 API latency by 42%.",
+                                "fact_ids": [seeded["wf1"].id],
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+
+    # Complete both skills and work on Vault H1 / Posting R1
+    draft = service.generate_section(user_a, draft.id, "skills", stub_ai)
+    draft = service.generate_section(user_a, draft.id, "work", stub_ai)
+    d0 = service.get_draft_detail(user_a, draft.id)
+    assert d0["is_stale_vault"] is False
+    assert d0["is_stale_job"] is False
+
+    # Mutate Vault -> H2
+    storage.vault.create_manual_fact(
+        user_a, VaultFactCreate(entry_id=None, kind="skill", value_text="Go")
+    )
+    assert service.get_draft_detail(user_a, draft.id)["is_stale_vault"] is True
+
+    # Regenerate ONLY skills -> work is still on H1 -> stays stale
+    service.generate_section(user_a, draft.id, "skills", stub_ai)
+    assert service.get_draft_detail(user_a, draft.id)["is_stale_vault"] is True
+
+    # Regenerate remaining completed section (work) -> all completed sections on H2 -> clears stale!
+    service.generate_section(user_a, draft.id, "work", stub_ai)
+    assert service.get_draft_detail(user_a, draft.id)["is_stale_vault"] is False
+
+    # Mutate Posting -> R2
+    storage.jobs.update_requirements(
+        user_a,
+        seeded["posting"].id,
+        seeded["posting"].requirements
+        + [
+            PostingRequirement(
+                id="req_go",
+                category="preferred",
+                interpretation="Build Go tools",
+                source_passage_ids=[],
+                original_text="",
+                skills=["Go"],
+            )
+        ],
+    )
+    assert service.get_draft_detail(user_a, draft.id)["is_stale_job"] is True
+
+    # Regenerate ONLY skills -> work still on R1 -> stays stale
+    service.generate_section(user_a, draft.id, "skills", stub_ai)
+    assert service.get_draft_detail(user_a, draft.id)["is_stale_job"] is True
+
+    # Regenerate remaining completed section (work) -> clears stale job flag!
+    service.generate_section(user_a, draft.id, "work", stub_ai)
+    d_final = service.get_draft_detail(user_a, draft.id)
+    assert d_final["is_stale_job"] is False
+    assert d_final["posting_changed"] is False
+
+
+def test_verbatim_fallback_fact_with_placeholder_stays_unverified_metric(tmp_path):
+    storage, user_a, _ = _make_storage_and_users(tmp_path)
+    work_entry = storage.vault.create_entry(
+        user_a,
+        VaultEntryCreate(kind="work", title="Engineer", organization="Acme"),
+    )
+    placeholder_fact = storage.vault.create_manual_fact(
+        user_a,
+        VaultFactCreate(
+            entry_id=work_entry.id,
+            kind="bullet",
+            value_text="Reduced Python API latency by [X%] using FastAPI.",
+        ),
+    )
+    posting = storage.jobs.create_posting(
+        user_id=user_a,
+        raw_text="Python Backend Engineer working with FastAPI microservices.",
+        title="Backend Engineer",
+        company="Acme",
+    )
+
+    service = TailoringService(storage.vault, storage.jobs, storage.tailor)
+    draft = service.create_draft(user_a, posting.id)
+
+    # LLM triggers hard rejection (polarity flip: increased instead of reduced)
+    stub_ai = StubAIEngine(
+        section_handlers={
+            "work": {
+                "entries": [
+                    {
+                        "entry_id": work_entry.id,
+                        "bullets": [
+                            {
+                                "text": "Increased Python API latency by [X%] using FastAPI.",
+                                "fact_ids": [placeholder_fact.id],
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    )
+
+    draft = service.generate_section(user_a, draft.id, "work", stub_ai)
+    bullet = draft.sections.work[0].bullets[0]
+    assert bullet.text == "Reduced Python API latency by [X%] using FastAPI."
+    assert bullet.claim_status == "UNVERIFIED_METRIC"
+    assert service.get_draft_detail(user_a, draft.id)["export_readiness"].ready is False
+
+

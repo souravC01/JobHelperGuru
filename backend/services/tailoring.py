@@ -1,3 +1,4 @@
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -27,18 +28,19 @@ from backend.repositories.tailor import VALID_SECTION_NAMES, TailorRepository
 from backend.repositories.vault import VaultRepository
 from backend.services.ai_engine import AIEngine, sanitize_dashes
 from backend.services.bulletcraft import (
-    TECH_ALIAS_FAMILIES,
     _ALIAS_TO_CANONICAL,
     _EVIDENCE_IMPLIES,
+    _extract_canonical_techs,
     check_export_readiness,
     detect_unverified_technologies,
     has_unfilled_placeholder,
     verify_draft_bullet,
 )
 from backend.services.requirements import compute_vault_gap_summary
-from backend.services.skill_matching import contains_skill
 
 FALLBACK_WARNING = "Reverted to verified vault wording after verification check."
+REWRITE_REJECTED_WARNING = "Rewrite rejected by verification; original bullet kept unchanged."
+_SKILL_ITEM_SPLIT_RE = re.compile(r"[,;|\n]+")
 VALID_CLAIM_STATUSES = frozenset(
     {"VERIFIED", "VERIFIED_DERIVED_METRIC", "UNVERIFIED_SKILL", "UNVERIFIED_METRIC"}
 )
@@ -168,34 +170,63 @@ def _build_entry_evidence(
     return evidence
 
 
+def _expanded_fact_techs(text: str) -> Set[str]:
+    direct = _extract_canonical_techs(text or "")
+    expanded = set(direct)
+    for tech in direct:
+        for implied in _EVIDENCE_IMPLIES.get(tech, ()):
+            expanded.add(implied)
+    return expanded
+
+
+def _skill_fact_items(value_text: str) -> Set[str]:
+    """Extract normalized list items from an explicit skill/tool vault fact."""
+    cleaned = sanitize_dashes(value_text or "")
+    items: Set[str] = set()
+    for chunk in _SKILL_ITEM_SPLIT_RE.split(cleaned):
+        item = " ".join(chunk.split()).strip()
+        if not item:
+            continue
+        items.add(item.casefold())
+        if ":" in item:
+            _, after = item.split(":", 1)
+            after_clean = " ".join(after.split()).strip()
+            if after_clean:
+                items.add(after_clean.casefold())
+    return items
+
+
 def _matching_fact_ids_for_skill(
     skill_text: str,
     snapshot: ApprovedVaultSnapshot,
     all_fact_texts: Sequence[str],
 ) -> List[str]:
-    """Verify a skill item against approved vault facts using alias-aware skill matching."""
+    """Verify a skill item against approved vault facts with strict case-sensitive and kind guards."""
     clean = _collapse_sanitized(skill_text)
     if not clean:
         return []
+
+    canonical = _ALIAS_TO_CANONICAL.get(clean.casefold())
+    if canonical is not None:
+        # Canonicalize BEFORE running detect_unverified_technologies so lowercase
+        # variants like "go", "node", "r", "spring" cannot bypass case-sensitive guards.
+        if detect_unverified_technologies(canonical, list(all_fact_texts)):
+            return []
+        matched_ids: List[str] = []
+        for fact in snapshot.facts:
+            if canonical in _expanded_fact_techs(fact.value_text):
+                matched_ids.append(fact.fact_id)
+        return matched_ids
+
+    # Non-taxonomy terms must not smuggle unverified canonical technologies,
+    # and may only match explicit skill/tool vault facts as exact list items (not arbitrary prose).
     if detect_unverified_technologies(clean, list(all_fact_texts)):
         return []
 
-    canonical = _ALIAS_TO_CANONICAL.get(clean.casefold())
-    candidate_aliases: List[str] = []
-    if canonical:
-        candidate_aliases.extend(TECH_ALIAS_FAMILIES.get(canonical, (canonical,)))
-        for child_tech, implied_parents in _EVIDENCE_IMPLIES.items():
-            if canonical in implied_parents:
-                candidate_aliases.extend(
-                    TECH_ALIAS_FAMILIES.get(child_tech, (child_tech,))
-                )
-    else:
-        candidate_aliases.append(clean)
-
-    unique_aliases = list(dict.fromkeys(candidate_aliases))
-    matched_ids: List[str] = []
+    clean_key = clean.casefold()
+    matched_ids = []
     for fact in snapshot.facts:
-        if any(contains_skill(fact.value_text, alias) for alias in unique_aliases):
+        if fact.kind in {"skill", "tool"} and clean_key in _skill_fact_items(fact.value_text):
             matched_ids.append(fact.fact_id)
     return matched_ids
 
@@ -380,7 +411,11 @@ class TailoringService:
                     if isinstance(raw_bold, list)
                     else []
                 )
-                is_summary = bool(raw_bullet.get("is_summary", False)) if section == "work" else False
+                is_summary = (
+                    bool(raw_bullet.get("is_summary", False))
+                    if (section == "work" and len(verified_bullets) == 0)
+                    else False
+                )
                 raw_status = raw_bullet.get("claim_status")
                 requested_status: Optional[ClaimStatus] = (
                     raw_status
@@ -430,12 +465,17 @@ class TailoringService:
                     if norm_fallback in seen_fallback_texts:
                         continue
                     seen_fallback_texts.add(norm_fallback)
+                    fallback_status: ClaimStatus = (
+                        "UNVERIFIED_METRIC"
+                        if has_unfilled_placeholder(fallback_text)
+                        else "VERIFIED"
+                    )
                     verified_bullets.append(
                         DraftBullet(
                             id=f"bul_{uuid.uuid4().hex[:12]}",
                             text=fallback_text,
                             fact_ids=[fallback_fact.fact_id],
-                            claim_status="VERIFIED",
+                            claim_status=fallback_status,
                             user_confirmed=False,
                             user_edited=False,
                             is_summary=False,
@@ -474,7 +514,6 @@ class TailoringService:
         if not isinstance(raw_groups, list):
             raise ValueError("Drafted skills section must contain a list field 'skills'.")
 
-        valid_fact_ids = {fact.fact_id for fact in snapshot.facts}
         all_fact_texts = [fact.value_text for fact in snapshot.facts]
         groups: List[SkillGroup] = []
         seen_skills_global: Set[str] = set()
@@ -518,11 +557,6 @@ class TailoringService:
 
             if not verified_skills:
                 continue
-
-            for fid in _dedupe_str_ids(raw_group.get("fact_ids")):
-                if fid in valid_fact_ids and fid not in seen_fids:
-                    seen_fids.add(fid)
-                    matched_fact_ids.append(fid)
 
             groups.append(
                 SkillGroup(
@@ -597,41 +631,62 @@ class TailoringService:
             if not isinstance(raw_output, dict):
                 raise ValueError("AI section drafting response must be a dictionary.")
 
-            updated_sections = draft.sections.model_copy(deep=True)
             if section == "skills":
-                updated_sections.skills = self._assemble_skills_section(
+                assembled_section: Any = self._assemble_skills_section(
                     raw_output, snapshot, budget
                 )
-            elif section == "work":
-                updated_sections.work = self._assemble_entry_section(
-                    "work", raw_output, posting, snapshot, budget
-                )
-            elif section == "projects":
-                updated_sections.projects = self._assemble_entry_section(
-                    "projects", raw_output, posting, snapshot, budget
-                )
-            elif section == "education":
-                updated_sections.education = self._assemble_entry_section(
-                    "education", raw_output, posting, snapshot, budget
+            else:
+                assembled_section = self._assemble_entry_section(
+                    section, raw_output, posting, snapshot, budget
                 )
         except Exception:
             self.tailor_repo.update_section_status(uid, draft_id, section, "failed")
             raise
 
-        coverage = compute_vault_gap_summary(posting.requirements, snapshot)
-        other_complete = any(
-            status == "complete"
-            for sec_name, status in draft.section_status.items()
-            if sec_name != section
+        # Re-fetch latest draft after slow LLM call to avoid lost updates on sibling sections/bullets
+        latest_draft = self.tailor_repo.get_draft(uid, draft_id)
+        if latest_draft is None:
+            raise LookupError(f"Tailored draft not found: {draft_id}")
+
+        updated_sections = latest_draft.sections.model_copy(deep=True)
+        setattr(updated_sections, section, assembled_section)
+        updated_sections.section_vault_hashes[section] = snapshot.vault_hash
+        updated_sections.section_posting_revisions[section] = posting.revision
+
+        merged_status = dict(latest_draft.section_status)
+        merged_status[section] = "complete"
+        completed_sections = [
+            sec_name for sec_name, status in merged_status.items() if status == "complete"
+        ]
+
+        all_vault_hashes_match = all(
+            updated_sections.section_vault_hashes.get(sec_name, latest_draft.vault_hash)
+            == snapshot.vault_hash
+            for sec_name in completed_sections
         )
+        all_posting_revs_match = all(
+            updated_sections.section_posting_revisions.get(
+                sec_name, latest_draft.posting_revision
+            )
+            == posting.revision
+            for sec_name in completed_sections
+        )
+
+        coverage = compute_vault_gap_summary(posting.requirements, snapshot)
         saved = self.tailor_repo.save_draft_sections(
             user_id=uid,
             draft_id=draft_id,
             sections=updated_sections,
             requirement_coverage=coverage,
             section_status={section: "complete"},
-            vault_hash=None if other_complete else snapshot.vault_hash,
-            posting_revision=None if other_complete else posting.revision,
+            vault_hash=(
+                snapshot.vault_hash if all_vault_hashes_match else latest_draft.vault_hash
+            ),
+            posting_revision=(
+                posting.revision
+                if all_posting_revs_match
+                else latest_draft.posting_revision
+            ),
         )
         if saved is None:
             raise LookupError(f"Tailored draft not found: {draft_id}")
@@ -914,32 +969,56 @@ class TailoringService:
             bold_spans=new_bold_spans,
         )
 
+        # Re-fetch latest draft after slow LLM call and merge ONLY the targeted bullet
+        latest_draft = self.tailor_repo.get_draft(uid, draft_id)
+        if latest_draft is None:
+            raise LookupError(f"Tailored draft not found: {draft_id}")
+
+        merged_sections = latest_draft.sections.model_copy(deep=True)
+        fresh_located = _locate_bullet(merged_sections, bullet_id)
+        if fresh_located is None:
+            raise LookupError(f"Bullet not found: {bullet_id}")
+
+        _, fresh_entry, _, target_bullet = fresh_located
+
         if verification.accepted:
-            bullet.text = verification.text
-            bullet.fact_ids = new_fact_ids
-            bullet.claim_status = verification.claim_status
-            bullet.bold_spans = verification.bold_spans
-            bullet.unverified_tools = verification.unverified_tools
-            bullet.warning = verification.warning
-            bullet.user_confirmed = False
-            bullet.user_edited = False
+            target_bullet.text = verification.text
+            target_bullet.fact_ids = new_fact_ids
+            target_bullet.claim_status = verification.claim_status
+            target_bullet.bold_spans = verification.bold_spans
+            target_bullet.unverified_tools = verification.unverified_tools
+            target_bullet.warning = verification.warning
+            target_bullet.user_confirmed = False
+            target_bullet.user_edited = False
         else:
             fallback_fact = _first_valid_cited_fact(
-                new_fact_ids, entry.entry_id, facts_by_id
-            ) or _first_valid_cited_fact(bullet.fact_ids, entry.entry_id, facts_by_id)
-            if fallback_fact is not None:
-                fallback_text = _collapse_sanitized(fallback_fact.value_text)
-                if fallback_text:
-                    bullet.text = fallback_text
-                    bullet.fact_ids = [fallback_fact.fact_id]
-            bullet.claim_status = "VERIFIED"
-            bullet.bold_spans = []
-            bullet.unverified_tools = []
-            bullet.warning = FALLBACK_WARNING
-            bullet.user_confirmed = False
-            bullet.user_edited = False
+                new_fact_ids, fresh_entry.entry_id, facts_by_id
+            ) or _first_valid_cited_fact(
+                target_bullet.fact_ids, fresh_entry.entry_id, facts_by_id
+            )
+            fallback_text = (
+                _collapse_sanitized(fallback_fact.value_text)
+                if fallback_fact is not None
+                else ""
+            )
+            if fallback_fact is not None and fallback_text:
+                target_bullet.text = fallback_text
+                target_bullet.fact_ids = [fallback_fact.fact_id]
+                target_bullet.claim_status = (
+                    "UNVERIFIED_METRIC"
+                    if has_unfilled_placeholder(fallback_text)
+                    else "VERIFIED"
+                )
+                target_bullet.bold_spans = []
+                target_bullet.unverified_tools = []
+                target_bullet.warning = FALLBACK_WARNING
+                target_bullet.user_confirmed = False
+                target_bullet.user_edited = False
+            else:
+                # Preserve existing bullet text, claim_status, unverified_tools, and user_confirmed
+                target_bullet.warning = REWRITE_REJECTED_WARNING
 
-        saved = self.tailor_repo.save_draft_sections(uid, draft_id, sections)
+        saved = self.tailor_repo.save_draft_sections(uid, draft_id, merged_sections)
         if saved is None:
             raise LookupError(f"Tailored draft not found: {draft_id}")
         return saved

@@ -105,6 +105,8 @@ class DraftSections(BaseModel):
     work: List[DraftSectionEntry] = Field(default_factory=list)
     projects: List[DraftSectionEntry] = Field(default_factory=list)
     education: List[DraftSectionEntry] = Field(default_factory=list)
+    section_vault_hashes: Dict[str, str] = Field(default_factory=dict)
+    section_posting_revisions: Dict[str, int] = Field(default_factory=dict)
 
 
 class ExportReadiness(BaseModel):
