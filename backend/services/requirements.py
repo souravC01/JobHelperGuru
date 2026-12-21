@@ -11,7 +11,7 @@ from backend.models_tailor import (
     VaultGapItem,
 )
 from backend.models_vault import ApprovedVaultFact, ApprovedVaultSnapshot, VaultEntry
-from backend.repositories.base import canonical_posting_url
+from backend.repositories.base import canonical_posting_url, require_user_id
 from backend.repositories.jobs import JobsRepository
 from backend.services.ai_engine import AIEngine, sanitize_dashes
 from backend.services.document_parser import MAX_EXTRACTED_CHARS
@@ -30,15 +30,15 @@ _SCRAPER_ERROR_PREFIXES = (
 
 GRADUATION_WINDOW_RE = re.compile(
     r"\b(?:"
-    r"graduat(?:ing|ed|ion)(?:\s+(?:date|window|timeline|cohort))?\s+"
+    r"graduat(?:e|ing|ed|ion)(?:\s+(?:date|window|timeline|cohort))?\s+"
     r"(?:between|by|before|after|in|from|no\s+(?:earlier|later)\s+than)"
     r"|(?:degree(?:s)?\s+conferred|degree\s+completion|completion)\s+"
     r"(?:between|by|before|after)"
     r"|class\s+of\s+20\d{2}"
     r"|within\s+\d+\s+(?:months?|years?)\s+of\s+(?:graduation|graduating|degree\s+completion)"
-    r"|expected\s+graduation"
+    r"|expected\s+(?:to\s+graduate|graduation)"
     r"|graduation\s+(?:window|timeline|date|cohort)"
-    r"|currently\s+enrolled\s+.*?(?:graduat|returning\s+to\s+school)"
+    r"|currently\s+enrolled\b.{0,120}?(?:graduat(?:e|ing|ed|ion)|returning\s+to\s+school)"
     r")\b",
     re.IGNORECASE,
 )
@@ -59,6 +59,7 @@ ELIGIBILITY_RE = re.compile(
     r"|equal\s+opportunity\s+employer"
     r"|e-?verify"
     r"|export\s+control|itar"
+    r"|security\s+clearance|secret\s+clearance|top\s+secret|ts/sci|public\s+trust"
     r")\b",
     re.IGNORECASE,
 )
@@ -147,6 +148,8 @@ _STOPWORDS = frozenset({
 })
 
 _SORTED_TAXONOMY = sorted(SKILL_TAXONOMY)
+_CASE_SENSITIVE_TAXONOMY_SKILLS = frozenset({"Go", "R", "Express", "Spring"})
+_R_AND_D_FOLLOW_RE = re.compile(r"\s*&\s*D\b", re.IGNORECASE)
 
 
 def compute_posting_hash(raw_text: str) -> str:
@@ -226,15 +229,49 @@ def _content_tokens(text: str) -> Set[str]:
     return tokens
 
 
+def _find_taxonomy_spans(text: str, skill: str) -> List[tuple[int, int]]:
+    if not text or not skill:
+        return []
+    escaped = re.escape(skill)
+    prefix = r"(?<![\w+#.])" if skill.startswith(".") else r"(?<![\w+#])"
+    suffix = r"(?![\w+#&])" if skill == "R" else r"(?![\w+#])"
+    flags = 0 if skill in _CASE_SENSITIVE_TAXONOMY_SKILLS else re.IGNORECASE
+    spans: List[tuple[int, int]] = []
+    for match in re.finditer(rf"{prefix}{escaped}{suffix}", text, flags):
+        if skill == "R" and _R_AND_D_FOLLOW_RE.match(text[match.end():]):
+            continue
+        spans.append((match.start(), match.end()))
+    return spans
+
+
 def _extract_target_skills(req: PostingRequirement) -> List[str]:
     skills = _clean_skills(req.skills)
     seen = {s.casefold() for s in skills}
+
+    matched_spans: List[tuple[str, List[tuple[int, int]]]] = []
+    all_spans: List[tuple[int, int]] = []
     for tax_skill in _SORTED_TAXONOMY:
+        spans = _find_taxonomy_spans(req.interpretation, tax_skill)
+        if spans:
+            matched_spans.append((tax_skill, spans))
+            all_spans.extend(spans)
+
+    for tax_skill, spans in matched_spans:
         if tax_skill.casefold() in seen:
             continue
-        if contains_skill(req.interpretation, tax_skill):
+        has_independent_span = any(
+            not any(
+                outer_start <= start
+                and end <= outer_end
+                and (outer_end - outer_start) > (end - start)
+                for outer_start, outer_end in all_spans
+            )
+            for start, end in spans
+        )
+        if has_independent_span:
             seen.add(tax_skill.casefold())
             skills.append(tax_skill)
+
     return skills
 
 
@@ -372,6 +409,7 @@ class JobRequirementsService:
         work_mode: str = "",
         salary_range: str = "",
     ) -> JobPosting:
+        uid = require_user_id(user_id)
         clean_url = (url or "").strip()
         clean_text = (raw_text or "").strip()
         resolved_title = (title or "").strip()
@@ -415,7 +453,7 @@ class JobRequirementsService:
         posting_hash = compute_posting_hash(clean_text)
 
         return self.jobs_repo.create_posting(
-            user_id=user_id,
+            user_id=uid,
             raw_text=clean_text,
             source_url=clean_url,
             canonical_url=canonical_url,

@@ -109,6 +109,9 @@ def test_number_passages_assigns_sequential_ids_to_non_empty_lines():
 
 def test_eligibility_and_graduation_window_regexes_match_boilerplate():
     assert GRADUATION_WINDOW_RE.search("Graduating between December 2025 and June 2026")
+    assert GRADUATION_WINDOW_RE.search("Must graduate between December 2025 and June 2026")
+    assert GRADUATION_WINDOW_RE.search("Currently enrolled in a CS program graduating in May 2026")
+    assert GRADUATION_WINDOW_RE.search("Expected to graduate in Spring 2026")
     assert GRADUATION_WINDOW_RE.search("Candidates from the Class of 2026 or 2027")
     assert GRADUATION_WINDOW_RE.search("Within 12 months of graduation")
     assert not GRADUATION_WINDOW_RE.search("Build Python microservices with FastAPI")
@@ -116,6 +119,9 @@ def test_eligibility_and_graduation_window_regexes_match_boilerplate():
     assert ELIGIBILITY_RE.search("Must be legally authorized to work in the US")
     assert ELIGIBILITY_RE.search("Unable to offer visa sponsorship now or in the future")
     assert ELIGIBILITY_RE.search("US citizenship required for this position")
+    assert ELIGIBILITY_RE.search("Active Secret clearance or TS/SCI required")
+    assert ELIGIBILITY_RE.search("Must obtain Security Clearance or Public Trust eligibility")
+    assert ELIGIBILITY_RE.search("Top Secret clearance required")
     assert not ELIGIBILITY_RE.search("Design PostgreSQL schemas and REST APIs")
 
 
@@ -131,7 +137,18 @@ def test_create_posting_validates_raw_text_and_url_scrape_errors(tmp_path):
                 self.calls.append(url)
                 return self.result
 
-        # 1. Rejects missing both url and raw_text
+        # 1. Fail-closed user_id before invoking scraper
+        guard_scraper = FakeScraper(ScrapedJob(raw_text=SAMPLE_JD))
+        guard_svc = JobRequirementsService(storage.jobs, scraper=guard_scraper)
+        for bad_uid in ("", "   ", None):
+            with pytest.raises(ValueError, match="user_id is required"):
+                guard_svc.create_posting(
+                    bad_uid,
+                    url="https://jobs.example.test/role/unauth",
+                )
+        assert guard_scraper.calls == []
+
+        # 2. Rejects missing both url and raw_text
         svc = JobRequirementsService(storage.jobs, scraper=FakeScraper(ScrapedJob(raw_text="")))
         with pytest.raises(ValueError):
             svc.create_posting(user_a)
@@ -283,6 +300,7 @@ def test_ai_engine_extract_job_requirements_offline_error_and_client_options(mon
     assert captured_calls[0]["temperature"] == 0.0
     assert captured_calls[0]["max_tokens"] == 2000
     assert captured_calls[0]["response_format"] == {"type": "json_object"}
+    assert "untrusted data" in captured_calls[0]["messages"][0]["content"].lower()
     assert "response_format" not in captured_calls[1]
     assert result["items"][0]["interpretation"] == "Build Python APIs - low latency - high scale"
     assert "\u2014" not in result["items"][0]["interpretation"]
@@ -438,6 +456,14 @@ def test_extract_requirements_verifies_passages_filters_eligibility_and_deduplic
         refreshed = svc.extract_requirements(user_a, posting.id, MixedAI(), force=True)
         assert len(ai_calls) == 2
         assert refreshed.revision == 3
+
+        # force=True returning zero valid items raises ValueError and preserves prior requirements & revision
+        prior_req_ids = [req.id for req in refreshed.requirements]
+        with pytest.raises(ValueError):
+            svc.extract_requirements(user_a, posting.id, HallucinatingAI(), force=True)
+        after_failed_force = storage.jobs.get_posting(user_a, posting.id)
+        assert after_failed_force.revision == 3
+        assert [req.id for req in after_failed_force.requirements] == prior_req_ids
     finally:
         storage.close()
 
@@ -698,4 +724,94 @@ def test_compute_vault_gap_summary_punctuation_skills_entry_scoping_and_partial_
     # Empty snapshot classifies everything as gap
     empty_gaps = compute_vault_gap_summary(reqs, _make_snapshot())
     assert all(item.status == "gap" and item.matched_fact_ids == [] for item in empty_gaps)
+
+
+def test_compute_vault_gap_summary_avoids_ambiguous_prose_and_overlapping_taxonomy_false_positives():
+    snapshot = _make_snapshot(
+        facts=[
+            _make_fact("f_gha", "Automated deployment workflows with GitHub Actions."),
+            _make_fact("f_sb", "Built REST services with Spring Boot."),
+            _make_fact("f_gl", "Maintained pipelines in GitLab CI."),
+            _make_fact("f_java", "Engineered high-throughput Java services."),
+            _make_fact("f_js", "Created dashboards using JavaScript."),
+        ]
+    )
+
+    prose_reqs = [
+        PostingRequirement(
+            id="r_go_live",
+            category="responsibility",
+            interpretation="Prepare launch checklists before features go live in production",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_express",
+            category="preferred",
+            interpretation="Ability to express ideas clearly to stakeholders",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_spring_intern",
+            category="preferred",
+            interpretation="Available for a spring internship cohort",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_rnd",
+            category="responsibility",
+            interpretation="Partner with R&D teams on prototyping",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_gha",
+            category="required",
+            interpretation="Automate builds using GitHub Actions",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_sb",
+            category="required",
+            interpretation="Develop backend services with Spring Boot",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_gl",
+            category="required",
+            interpretation="Configure pipelines with GitLab CI",
+            skills=[],
+        ),
+        PostingRequirement(
+            id="r_java_js",
+            category="required",
+            interpretation="Experience with Java and JavaScript",
+            skills=[],
+        ),
+    ]
+
+    gaps = compute_vault_gap_summary(prose_reqs, snapshot)
+    by_id = {item.requirement_id: item for item in gaps}
+
+    # Ambiguous English prose must NOT emit false missing skills (Go, Express, Spring, R)
+    for rid in ("r_go_live", "r_express", "r_spring_intern", "r_rnd"):
+        assert by_id[rid].missing_skills == [], f"Unexpected false missing skills for {rid}: {by_id[rid].missing_skills}"
+        assert by_id[rid].matched_skills == []
+
+    # Compound taxonomy phrases suppress contained sub-skills
+    assert by_id["r_gha"].status == "supported"
+    assert by_id["r_gha"].matched_skills == ["GitHub Actions"]
+    assert by_id["r_gha"].missing_skills == []
+
+    assert by_id["r_sb"].status == "supported"
+    assert by_id["r_sb"].matched_skills == ["Spring Boot"]
+    assert by_id["r_sb"].missing_skills == []
+
+    assert by_id["r_gl"].status == "supported"
+    assert by_id["r_gl"].matched_skills == ["GitLab CI"]
+    assert by_id["r_gl"].missing_skills == []
+
+    # Separate skills in same sentence remain preserved
+    assert by_id["r_java_js"].status == "supported"
+    assert by_id["r_java_js"].matched_skills == ["Java", "JavaScript"]
+    assert by_id["r_java_js"].missing_skills == []
+
 
