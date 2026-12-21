@@ -997,3 +997,69 @@ Return strict JSON:
             except Exception as e:
                 raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
 
+    # --- 7. Passage-Anchored Job Requirement Extraction ---
+    def extract_job_requirements(self, passages_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract passage-anchored job requirements from numbered job description passages."""
+        with self._client_scope() as client:
+            if not client:
+                raise RuntimeError("AI provider API key is required for requirement extraction.")
+            system_prompt = (
+                "You are a strict, factual job description requirements extractor.\n"
+                "Extract structured requirements using ONLY the supplied numbered passages (p1, p2, ...).\n"
+                "Rules:\n"
+                "- Return strict JSON only with top-level key \"items\".\n"
+                "- Schema:\n"
+                "  {\"items\": [{\"category\": \"required|responsibility|preferred|eligibility\", "
+                "\"interpretation\": \"...\", \"source_passage_ids\": [\"p1\"], "
+                "\"skills\": [\"Python\", \"SQL\"]}]}\n"
+                "- Every item MUST cite one or more exact passage IDs from the provided passages in "
+                "\"source_passage_ids\". Never invent or guess passage IDs.\n"
+                "- Classify work authorization, visa sponsorship, citizenship, E-Verify, security clearance, "
+                "and graduation date or new grad cohort windows under category \"eligibility\" so they can be excluded.\n"
+                "- Use \"required\" for must-have technical skills and qualifications, \"responsibility\" for "
+                "day-to-day engineering duties and deliverables, and \"preferred\" for nice-to-have qualifications.\n"
+                "- Keep \"interpretation\" concise, factual, and grounded solely in the cited passages.\n"
+                "- List only concrete technical tools, languages, frameworks, and domain skills in \"skills\".\n"
+                "- Never use unicode em-dashes or en-dashes; use standard hyphens (-) exclusively."
+            )
+            request_kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(passages_payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 2000,
+                "response_format": {"type": "json_object"},
+            }
+            try:
+                try:
+                    resp = client.chat.completions.create(**request_kwargs)
+                except Exception as exc:
+                    if "response_format" not in str(exc).lower():
+                        raise
+                    fallback_kwargs = dict(request_kwargs)
+                    fallback_kwargs.pop("response_format", None)
+                    resp = client.chat.completions.create(**fallback_kwargs)
+                raw_content = extract_raw_content_from_response(resp)
+                data = extract_json_from_llm_response(raw_content)
+                if not isinstance(data, dict):
+                    raise ValueError("Job requirements extraction response must be a JSON object.")
+                items = data.get("items", [])
+                if not isinstance(items, list):
+                    raise ValueError("Job requirements extraction response field 'items' must be a list.")
+                sanitized_items: List[Dict[str, Any]] = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    clean_item = dict(item)
+                    if "interpretation" in clean_item and clean_item["interpretation"] is not None:
+                        clean_item["interpretation"] = sanitize_dashes(
+                            str(clean_item["interpretation"])
+                        ).strip()
+                    sanitized_items.append(clean_item)
+                return {"items": sanitized_items}
+            except Exception as e:
+                raise RuntimeError(f"AI API Provider Failed ({self.model_name}): {str(e)}") from e
+
+
