@@ -20,6 +20,7 @@ import {
   downloadExcelReport,
 } from '../api/client';
 import { localDate } from '../utils/localDate';
+import { safeExternalUrl } from '../utils/safeUrl';
 
 const STATUS_OPTIONS = ['Wishlist', 'Applied', 'Interviewing', 'Offered', 'Rejected', 'Archived'];
 const METRIC_CARD_CLASS = 'card-corporate p-4 bg-white border border-[#e0e0e0] rounded-lg flex items-center justify-between shadow-none text-left cursor-pointer outline-offset-2 focus-visible:outline-2 focus-visible:outline-[#0a66c2] aria-pressed:outline-2 aria-pressed:outline-[#0a66c2]';
@@ -347,6 +348,7 @@ export default function ApplicationsTracker({
               <tbody className="divide-y divide-[#e0e0e0]">
                 {filteredApps.map((app) => {
                   const isOverdue = isFollowUpDue(app);
+                  const safeAppUrl = safeExternalUrl(app.url);
 
                   return (
                     <tr
@@ -362,9 +364,9 @@ export default function ApplicationsTracker({
                       <td className="py-3 px-4">
                         <div className="font-bold text-[#000000] flex items-center gap-1.5 text-xs">
                           <span className="min-w-0 [overflow-wrap:anywhere]">{app.company}</span>
-                          {app.url && (
+                          {safeAppUrl && (
                             <a
-                              href={app.url}
+                              href={safeAppUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-[#666666] hover:text-[#0a66c2] transition-colors shrink-0"

@@ -20,6 +20,7 @@ import {
 import SkillsMatrix from './SkillsMatrix';
 import ATSKeywordBank from './ATSKeywordBank';
 import { analyzeJob, addApplication } from '../api/client';
+import { safeExternalUrl } from '../utils/safeUrl';
 
 export default function JobAnalyzer({
   onJobAnalyzed,
@@ -307,17 +308,20 @@ export default function JobAnalyzer({
                     </div>
                   )}
 
-                  {currentJob.source_url && currentJob.source_url !== 'manual_paste' && (
-                    <a
-                      href={currentJob.source_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 text-[#0a66c2] hover:underline transition-colors ml-1 font-semibold"
-                    >
-                      <ExternalLink size={12} />
-                      <span>Original Link</span>
-                    </a>
-                  )}
+                  {(() => {
+                    const safeUrl = currentJob.source_url !== 'manual_paste' ? safeExternalUrl(currentJob.source_url) : null;
+                    return safeUrl ? (
+                      <a
+                        href={safeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center gap-1 text-[#0a66c2] hover:underline transition-colors ml-1 font-semibold"
+                      >
+                        <ExternalLink size={12} />
+                        <span>Original Link</span>
+                      </a>
+                    ) : null;
+                  })()}
                 </div>
               </div>
 

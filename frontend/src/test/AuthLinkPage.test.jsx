@@ -21,7 +21,10 @@ describe('AuthLinkPage Component', () => {
     await waitFor(() => {
       expect(screen.getByText(/Email Verified!/i)).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: /Sign In/i })).toBeInTheDocument();
+    const signInBtn = screen.getByRole('button', { name: /Sign In/i });
+    expect(signInBtn).toBeInTheDocument();
+    expect(signInBtn).toHaveClass('bg-[#0a66c2]');
+    expect(signInBtn).not.toHaveClass('bg-primary-600');
   });
 
   it('displays error when email verification fails', async () => {
@@ -53,12 +56,19 @@ describe('AuthLinkPage Component', () => {
     fireEvent.change(newPassInput, { target: { value: 'NewSecurePassword123!' } });
     fireEvent.change(confirmPassInput, { target: { value: 'NewSecurePassword123!' } });
 
-    fireEvent.click(screen.getByRole('button', { name: /Set New Password/i }));
+    const submitBtn = screen.getByRole('button', { name: /Set New Password/i });
+    expect(submitBtn).toHaveClass('bg-[#0a66c2]');
+    expect(submitBtn).not.toHaveClass('bg-primary-600');
+
+    fireEvent.click(submitBtn);
 
     await waitFor(() => {
       expect(resetSpy).toHaveBeenCalledWith('reset-token-456', 'NewSecurePassword123!');
       expect(screen.getByText(/Password Updated!/i)).toBeInTheDocument();
     });
+    const signInBtn = screen.getByRole('button', { name: /Sign In/i });
+    expect(signInBtn).toHaveClass('bg-[#0a66c2]');
+    expect(signInBtn).not.toHaveClass('bg-primary-600');
   });
 
   it('shows validation error when passwords do not match', async () => {

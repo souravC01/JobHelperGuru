@@ -92,4 +92,17 @@ describe('JobAnalyzer duplicate URL detection (L10)', () => {
 
     expect(screen.queryByText(/Already tracked:/i)).not.toBeInTheDocument()
   })
+
+  it('omits Original Link for unsafe javascript: URLs and renders it for https: URLs', () => {
+    const { rerender } = render(
+      <JobAnalyzer currentJob={{ title: 'Engineer', company: 'Acme', source_url: 'javascript:alert(1)' }} />
+    )
+    expect(screen.queryByRole('link', { name: /Original Link/i })).toBeNull()
+
+    rerender(
+      <JobAnalyzer currentJob={{ title: 'Engineer', company: 'Acme', source_url: 'https://acme.example/jobs/1' }} />
+    )
+    const link = screen.getByRole('link', { name: /Original Link/i })
+    expect(link).toHaveAttribute('href', 'https://acme.example/jobs/1')
+  })
 })

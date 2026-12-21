@@ -201,4 +201,21 @@ describe('ApplicationsTracker state synchronization and local dates (B12, B13, B
     expect(screen.getByText('Archived')).toBeInTheDocument()
     expect(screen.getByText('DataFlow')).toBeInTheDocument()
   })
+
+  it('omits unsafe javascript: links and keeps valid https: links in Table and Kanban views', () => {
+    const mixedUrlApps = [
+      { ...sampleApps[0], id: 'safe-1', company: 'SafeCo', url: 'https://safeco.example/job' },
+      { ...sampleApps[1], id: 'evil-1', company: 'EvilCo', url: 'javascript:alert(1)' },
+    ]
+    render(<ApplicationsTracker applications={mixedUrlApps} onApplicationsChanged={vi.fn()} />)
+
+    let links = screen.getAllByRole('link')
+    expect(links).toHaveLength(1)
+    expect(links[0]).toHaveAttribute('href', 'https://safeco.example/job')
+
+    fireEvent.click(screen.getByRole('button', { name: /kanban/i }))
+    links = screen.getAllByRole('link')
+    expect(links).toHaveLength(1)
+    expect(links[0]).toHaveAttribute('href', 'https://safeco.example/job')
+  })
 })

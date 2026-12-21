@@ -1,4 +1,5 @@
 import { MapPin, DollarSign, Calendar, ExternalLink, ArrowRight, ArrowLeft } from 'lucide-react';
+import { safeExternalUrl } from '../utils/safeUrl';
 
 const COLUMNS = [
   { id: 'Wishlist', label: 'Wishlist', badge: 'status-wishlist' },
@@ -58,6 +59,7 @@ export default function KanbanBoard({ applications = [], onUpdateStatus }) {
                 columnApps.map((app) => {
                   const nextStatus = getNextStatus(app.status);
                   const prevStatus = getPrevStatus(app.status);
+                  const safeAppUrl = safeExternalUrl(app.url);
 
                   return (
                     <div
@@ -67,9 +69,9 @@ export default function KanbanBoard({ applications = [], onUpdateStatus }) {
                       <div>
                         <div className="flex items-start justify-between gap-1">
                           <h4 className="font-bold text-[#000000] line-clamp-1">{app.company}</h4>
-                          {app.url && (
+                          {safeAppUrl && (
                             <a
-                              href={app.url}
+                              href={safeAppUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-[#666666] hover:text-[#0a66c2] p-0.5"
