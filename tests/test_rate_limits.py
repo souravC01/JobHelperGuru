@@ -212,7 +212,7 @@ def test_rate_limiter_cleanup_expired():
     assert cleaned >= 1
 
 
-def test_get_client_ip_vercel_and_ignores_legacy_render_header():
+def test_get_client_ip_ignores_forged_vercel_and_legacy_render_headers():
     from backend.services.rate_limiter import get_client_ip
     from unittest.mock import MagicMock
 
@@ -222,11 +222,21 @@ def test_get_client_ip_vercel_and_ignores_legacy_render_header():
     # Legacy Render proxy header is no longer trusted
     assert get_client_ip(req_render, trust_proxy_headers=True) == "10.0.0.1"
 
-    req_vercel = MagicMock()
-    req_vercel.headers = {"x-vercel-forwarded-for": "1.2.3.4, 198.51.100.42"}
-    req_vercel.client.host = "10.0.0.1"
-    assert get_client_ip(req_vercel, trust_proxy_headers=True) == "198.51.100.42"
-    assert get_client_ip(req_vercel, trust_proxy_headers=False) == "10.0.0.1"
+    req_vercel_only = MagicMock()
+    req_vercel_only.headers = {"x-vercel-forwarded-for": "1.2.3.4, 198.51.100.42"}
+    req_vercel_only.client.host = "10.0.0.1"
+    # Forged X-Vercel-Forwarded-For must be ignored when Cloud Run is directly reachable
+    assert get_client_ip(req_vercel_only, trust_proxy_headers=True) == "10.0.0.1"
+    assert get_client_ip(req_vercel_only, trust_proxy_headers=False) == "10.0.0.1"
+
+    req_vercel_with_xff = MagicMock()
+    req_vercel_with_xff.headers = {
+        "x-vercel-forwarded-for": "198.51.100.42",
+        "x-forwarded-for": "1.2.3.4, 203.0.113.195",
+    }
+    req_vercel_with_xff.client.host = "10.0.0.1"
+    assert get_client_ip(req_vercel_with_xff, trust_proxy_headers=True) == "203.0.113.195"
+    assert get_client_ip(req_vercel_with_xff, trust_proxy_headers=False) == "10.0.0.1"
 
 
 def test_get_client_ip_x_forwarded_for():

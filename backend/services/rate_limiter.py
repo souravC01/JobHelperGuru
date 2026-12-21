@@ -127,11 +127,6 @@ class RateLimiter:
 def get_client_ip(request: Request, trust_proxy_headers: bool = False) -> str:
     """Returns the remote client IP safely."""
     if trust_proxy_headers:
-        vercel_forwarded = request.headers.get("x-vercel-forwarded-for")
-        if vercel_forwarded:
-            parts = [part.strip() for part in vercel_forwarded.split(",") if part.strip()]
-            if parts:
-                return parts[-1]
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
             parts = [part.strip() for part in forwarded.split(",") if part.strip()]
