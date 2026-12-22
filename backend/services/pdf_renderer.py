@@ -77,10 +77,21 @@ def is_libreoffice_available() -> bool:
 
 
 def _kill_process(proc: subprocess.Popen) -> None:
-    """Terminate the LibreOffice process and its POSIX process group if applicable."""
-    if os.name != "nt" and hasattr(os, "killpg"):
-        pid = getattr(proc, "pid", None)
-        if isinstance(pid, int) and pid > 0:
+    """Terminate the LibreOffice process and its child process tree if applicable."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif hasattr(os, "killpg"):
             try:
                 if os.getpgid(pid) == pid:
                     os.killpg(pid, signal.SIGKILL)
@@ -101,17 +112,21 @@ def convert_docx_to_pdf(
     """Convert DOCX bytes into PDF bytes using isolated headless LibreOffice."""
     if not docx_bytes:
         raise ValueError("DOCX input bytes must not be empty.")
-    if timeout_seconds <= 0:
-        raise ValueError("timeout_seconds must be greater than 0.")
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be a finite number greater than 0.")
 
-    binary = binary_path or find_libreoffice_binary()
+    explicit_binary = (binary_path or "").strip()
+    binary = explicit_binary or find_libreoffice_binary()
     if not binary:
         raise LibreOfficeUnavailableError(
             "Headless LibreOffice (soffice) is not installed or not found on PATH."
         )
 
     with _LIBREOFFICE_LOCK:
-        with tempfile.TemporaryDirectory(prefix="jhg-lo-") as tmp_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="jhg-lo-",
+            ignore_cleanup_errors=True,
+        ) as tmp_dir:
             tmp_path = Path(tmp_dir)
             input_docx = tmp_path / "input.docx"
             input_docx.write_bytes(docx_bytes)
@@ -125,6 +140,8 @@ def convert_docx_to_pdf(
             env["TMPDIR"] = str(tmp_path)
             if os.name == "nt":
                 env["USERPROFILE"] = str(tmp_path)
+                env["TEMP"] = str(tmp_path)
+                env["TMP"] = str(tmp_path)
             else:
                 env["XDG_CONFIG_HOME"] = str(tmp_path / ".config")
                 env["XDG_CACHE_HOME"] = str(tmp_path / ".cache")
@@ -170,6 +187,15 @@ def convert_docx_to_pdf(
                 try:
                     proc.communicate(timeout=5)
                 except Exception:
+                    for stream in (
+                        getattr(proc, "stdout", None),
+                        getattr(proc, "stderr", None),
+                    ):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
                     try:
                         proc.wait(timeout=2)
                     except Exception:
@@ -239,15 +265,39 @@ def measure_pdf_layout(
 ) -> PdfLayoutMetrics:
     """Measure PDF page count, page-1 vertical fill ratio, and text Y bounds."""
     reader = _open_pdf_reader(pdf_bytes)
-    page_count = len(reader.pages)
+    try:
+        page_count = len(reader.pages)
+    except Exception as exc:
+        raise PdfConversionError(f"Failed to read PDF pages: {exc}") from exc
     if page_count == 0:
         raise PdfConversionError("Rendered PDF has 0 pages.")
 
-    page = reader.pages[0]
     try:
+        page = reader.pages[0]
+    except Exception as exc:
+        raise PdfConversionError(f"Failed to read PDF page 1: {exc}") from exc
+
+    try:
+        raw_bottom = float(page.mediabox.bottom)
+        raw_top = float(page.mediabox.top)
         raw_height = float(page.mediabox.height)
-        page_height_pt = raw_height if math.isfinite(raw_height) and raw_height > 0 else 792.0
+        if (
+            math.isfinite(raw_bottom)
+            and math.isfinite(raw_top)
+            and math.isfinite(raw_height)
+            and raw_height > 0
+            and raw_top > raw_bottom
+        ):
+            page_bottom_pt = raw_bottom
+            page_top_pt = raw_top
+            page_height_pt = raw_height
+        else:
+            page_bottom_pt = 0.0
+            page_top_pt = 792.0
+            page_height_pt = 792.0
     except Exception:
+        page_bottom_pt = 0.0
+        page_top_pt = 792.0
         page_height_pt = 792.0
 
     found_text = False
@@ -278,8 +328,8 @@ def measure_pdf_layout(
     except Exception as exc:
         raise PdfConversionError(f"Failed to inspect PDF layout: {exc}") from exc
 
-    top_edge = page_height_pt - (margin_top_in * 72.0)
-    bottom_edge = margin_bottom_in * 72.0
+    top_edge = page_top_pt - (margin_top_in * 72.0)
+    bottom_edge = page_bottom_pt + (margin_bottom_in * 72.0)
     printable_height = max(1.0, top_edge - bottom_edge)
 
     if found_text:
@@ -329,50 +379,57 @@ def extract_pdf_links_and_text(pdf_bytes: bytes) -> Tuple[str, List[str]]:
     links: List[str] = []
     seen_links: Set[str] = set()
 
-    for page in reader.pages:
-        try:
-            raw_text = (page.extract_text() or "").strip()
-        except Exception as exc:
-            raise PdfConversionError(f"Failed to extract text from PDF: {exc}") from exc
-        if raw_text:
-            page_texts.append(raw_text)
+    try:
+        for page in reader.pages:
+            try:
+                raw_text = (page.extract_text() or "").strip()
+            except Exception as exc:
+                raise PdfConversionError(
+                    f"Failed to extract text from PDF: {exc}"
+                ) from exc
+            if raw_text:
+                page_texts.append(raw_text)
 
-        annots = page.get("/Annots")
-        if not annots:
-            continue
-        try:
-            annot_list = annots.get_object() if hasattr(annots, "get_object") else annots
-            if not isinstance(annot_list, Sequence) or isinstance(annot_list, (str, bytes)):
+            annots = page.get("/Annots")
+            if not annots:
                 continue
-            for annot_ref in annot_list:
-                try:
-                    annot = (
-                        annot_ref.get_object()
-                        if hasattr(annot_ref, "get_object")
-                        else annot_ref
-                    )
-                    if not hasattr(annot, "get") or annot.get("/Subtype") != "/Link":
-                        continue
-                    action = annot.get("/A")
-                    if action is None:
-                        continue
-                    action_obj = (
-                        action.get_object() if hasattr(action, "get_object") else action
-                    )
-                    if not hasattr(action_obj, "get") or action_obj.get("/S") != "/URI":
-                        continue
-                    raw_uri = action_obj.get("/URI")
-                    if raw_uri is None:
-                        continue
-                    if hasattr(raw_uri, "get_object"):
-                        raw_uri = raw_uri.get_object()
-                    uri = str(raw_uri).strip()
-                    if uri and uri not in seen_links:
-                        seen_links.add(uri)
-                        links.append(uri)
-                except Exception:
+            try:
+                annot_list = annots.get_object() if hasattr(annots, "get_object") else annots
+                if not isinstance(annot_list, Sequence) or isinstance(annot_list, (str, bytes)):
                     continue
-        except Exception:
-            continue
+                for annot_ref in annot_list:
+                    try:
+                        annot = (
+                            annot_ref.get_object()
+                            if hasattr(annot_ref, "get_object")
+                            else annot_ref
+                        )
+                        if not hasattr(annot, "get") or annot.get("/Subtype") != "/Link":
+                            continue
+                        action = annot.get("/A")
+                        if action is None:
+                            continue
+                        action_obj = (
+                            action.get_object() if hasattr(action, "get_object") else action
+                        )
+                        if not hasattr(action_obj, "get") or action_obj.get("/S") != "/URI":
+                            continue
+                        raw_uri = action_obj.get("/URI")
+                        if raw_uri is None:
+                            continue
+                        if hasattr(raw_uri, "get_object"):
+                            raw_uri = raw_uri.get_object()
+                        uri = str(raw_uri).strip()
+                        if uri and uri not in seen_links:
+                            seen_links.add(uri)
+                            links.append(uri)
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+    except PdfConversionError:
+        raise
+    except Exception as exc:
+        raise PdfConversionError(f"Failed to read PDF pages: {exc}") from exc
 
     return "\n\n".join(page_texts), links

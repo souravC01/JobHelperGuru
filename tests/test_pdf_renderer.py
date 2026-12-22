@@ -252,8 +252,25 @@ def test_convert_docx_to_pdf_missing_binary_raises_unavailable(monkeypatch):
     with pytest.raises(LibreOfficeUnavailableError):
         convert_docx_to_pdf(b"PK\x03\x04fake-docx-bytes")
 
+    with pytest.raises(LibreOfficeUnavailableError):
+        convert_docx_to_pdf(b"PK\x03\x04fake-docx-bytes", binary_path="   ")
+
     with pytest.raises(ValueError):
         convert_docx_to_pdf(b"")
+
+    with pytest.raises(ValueError):
+        convert_docx_to_pdf(
+            b"PK\x03\x04fake-docx-bytes",
+            timeout_seconds=float("nan"),
+            binary_path="/fake/soffice",
+        )
+
+    with pytest.raises(ValueError):
+        convert_docx_to_pdf(
+            b"PK\x03\x04fake-docx-bytes",
+            timeout_seconds=float("inf"),
+            binary_path="/fake/soffice",
+        )
 
 
 def test_convert_docx_to_pdf_invokes_isolated_profile_and_returns_pdf(monkeypatch):
@@ -315,6 +332,8 @@ def test_convert_docx_to_pdf_invokes_isolated_profile_and_returns_pdf(monkeypatc
     assert Path(env["TMPDIR"]) == outdir
     if os.name == "nt":
         assert Path(env["USERPROFILE"]) == outdir
+        assert Path(env["TEMP"]) == outdir
+        assert Path(env["TMP"]) == outdir
 
     assert captured["timeout"] == 12.5
     assert captured["input_exists_during_run"] is True
@@ -444,3 +463,95 @@ def test_convert_docx_to_pdf_serializes_concurrent_calls(monkeypatch):
     assert completed == 2
     assert len(results) == 2
     assert max_concurrent == 1
+
+
+def test_encrypted_and_missing_pages_catalog_pdfs_raise_conversion_error():
+    # Encrypted PDF (pypdf raises FileNotDecryptedError when accessing reader.pages)
+    enc_writer = PdfWriter()
+    enc_writer.add_blank_page(width=612.0, height=792.0)
+    enc_writer.encrypt("secret-password", algorithm="RC4-40")
+    enc_buf = io.BytesIO()
+    enc_writer.write(enc_buf)
+    encrypted_pdf = enc_buf.getvalue()
+
+    with pytest.raises(PdfConversionError):
+        measure_pdf_layout(encrypted_pdf)
+
+    with pytest.raises(PdfConversionError):
+        extract_pdf_links_and_text(encrypted_pdf)
+
+    # Structurally minimal PDF with /Catalog root missing /Pages entry
+    no_pages_pdf = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+        b"xref\n0 2\n"
+        b"0000000000 65535 f \n"
+        b"0000000009 00000 n \n"
+        b"trailer\n<< /Size 2 /Root 1 0 R >>\n"
+        b"startxref\n46\n"
+        b"%%EOF\n"
+    )
+
+    with pytest.raises(PdfConversionError):
+        measure_pdf_layout(no_pages_pdf)
+
+    with pytest.raises(PdfConversionError):
+        extract_pdf_links_and_text(no_pages_pdf)
+
+
+def test_timeout_secondary_communicate_timeout_closes_pipes_and_raises(monkeypatch):
+    class FakePipe:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    state = {
+        "killed": False,
+        "communicate_calls": 0,
+        "wait_calls": 0,
+        "stdout": FakePipe(),
+        "stderr": FakePipe(),
+        "taskkill_cmds": [],
+    }
+
+    class StubbornPopen:
+        def __init__(self, cmd, **kwargs):
+            self.returncode = None
+            self.pid = 42424
+            self.stdout = state["stdout"]
+            self.stderr = state["stderr"]
+
+        def communicate(self, timeout=None):
+            state["communicate_calls"] += 1
+            raise subprocess.TimeoutExpired(cmd=["soffice"], timeout=timeout or 1.0)
+
+        def wait(self, timeout=None):
+            state["wait_calls"] += 1
+            raise subprocess.TimeoutExpired(cmd=["soffice"], timeout=timeout or 1.0)
+
+        def kill(self):
+            state["killed"] = True
+
+    def fake_run(cmd, **kwargs):
+        state["taskkill_cmds"].append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(pdf_renderer.subprocess, "Popen", StubbornPopen)
+    monkeypatch.setattr(pdf_renderer.subprocess, "run", fake_run)
+
+    with pytest.raises(PdfConversionError, match="timed out"):
+        convert_docx_to_pdf(
+            b"PK\x03\x04fake-docx",
+            timeout_seconds=0.25,
+            binary_path="/fake/soffice",
+        )
+
+    assert state["killed"] is True
+    assert state["communicate_calls"] == 2
+    assert state["wait_calls"] == 1
+    assert state["stdout"].closed is True
+    assert state["stderr"].closed is True
+    if os.name == "nt":
+        assert state["taskkill_cmds"] == [["taskkill", "/T", "/F", "/PID", "42424"]]
