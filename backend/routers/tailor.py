@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
@@ -16,6 +17,7 @@ from backend.routers.auth import get_current_user
 from backend.services.ai_engine import UpstreamAIError
 from backend.services.export_service import (
     DEFAULT_MAX_USER_STORAGE_BYTES,
+    ExportStorageError,
     PDF_MEDIA_TYPE,
     TailorExportService,
 )
@@ -30,6 +32,8 @@ from backend.services.rate_limiter import RateLimiter
 from backend.services.resume_files import format_content_disposition
 from backend.services.resume_templates import list_template_metadata
 from backend.services.tailoring import TailoringService, draft_has_bullet
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/tailor", tags=["tailor"])
 
@@ -546,6 +550,8 @@ def preview_draft(
             draft_id,
             template_id=req.template_id if req is not None else None,
         )
+    except HTTPException:
+        raise
     except ExportBlockedError as exc:
         raise HTTPException(
             status_code=409,
@@ -559,8 +565,15 @@ def preview_draft(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except PdfConversionError as exc:
-        raise HTTPException(status_code=500, detail=f"PDF rendering failed: {exc}")
+    except PdfConversionError:
+        logger.exception("PDF preview conversion failed for draft %s", draft_id)
+        raise HTTPException(
+            status_code=500,
+            detail="PDF rendering failed. Please try again or export DOCX.",
+        )
+    except Exception:
+        logger.exception("Unexpected error during draft preview for draft %s", draft_id)
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
     if format == "meta":
         return {
@@ -575,7 +588,7 @@ def preview_draft(
             "suggested_vault_entry_ids": fit.suggested_vault_entry_ids,
         }
 
-    if fit.pdf_bytes is None:
+    if not fit.pdf_bytes:
         raise HTTPException(
             status_code=503,
             detail={
@@ -621,6 +634,8 @@ def export_draft(
             template_id=req.template_id if req is not None else None,
             application_id=req.application_id if req is not None else None,
         )
+    except HTTPException:
+        raise
     except ExportBlockedError as exc:
         raise HTTPException(
             status_code=409,
@@ -634,13 +649,21 @@ def export_draft(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except PdfConversionError as exc:
-        raise HTTPException(status_code=500, detail=f"PDF rendering failed: {exc}")
-    except RuntimeError as exc:
+    except PdfConversionError:
+        logger.exception("PDF export conversion failed for draft %s", draft_id)
+        raise HTTPException(
+            status_code=500,
+            detail="PDF rendering failed. Please try again or export DOCX.",
+        )
+    except ExportStorageError:
+        logger.exception("Storage error during draft export for draft %s", draft_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Storage service temporarily unavailable: {exc}",
+            detail="Storage service temporarily unavailable.",
         )
+    except Exception:
+        logger.exception("Unexpected error during draft export for draft %s", draft_id)
+        raise HTTPException(status_code=500, detail="Internal server error.")
 
 
 @router.get("/drafts/{draft_id}/exports", response_model=List[TailoredExport])

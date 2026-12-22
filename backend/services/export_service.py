@@ -1,3 +1,4 @@
+import logging
 import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
@@ -7,6 +8,8 @@ from backend.repositories.base import require_user_id
 from backend.services.page_fitter import FitRenderResult, fit_and_render_resume
 from backend.services.pdf_renderer import LibreOfficeUnavailableError
 
+logger = logging.getLogger(__name__)
+
 DOCX_MEDIA_TYPE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
@@ -14,6 +17,10 @@ PDF_MEDIA_TYPE = "application/pdf"
 DEFAULT_MAX_USER_STORAGE_BYTES = 50 * 1024 * 1024
 
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+class ExportStorageError(RuntimeError):
+    """Raised when object storage fails to persist an export artifact."""
 
 
 def _sanitize_segment(raw: Optional[str]) -> str:
@@ -78,7 +85,19 @@ class TailorExportService:
                 blob_removed = bool(
                     self.object_storage.delete_file(file_key, user_id=user_id)
                 )
-            except Exception:
+                if not blob_removed:
+                    logger.warning(
+                        "Export rollback could not delete object %s for attachment %s",
+                        file_key,
+                        attachment_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Export rollback failed deleting object %s for attachment %s: %s",
+                    file_key,
+                    attachment_id,
+                    exc,
+                )
                 blob_removed = False
         try:
             if blob_removed:
@@ -87,8 +106,12 @@ class TailorExportService:
                 self.storage.update_attachment_deletion_state(
                     attachment_id, "failed", user_id=user_id
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Export rollback failed updating attachment %s cleanup state: %s",
+                attachment_id,
+                exc,
+            )
 
     def _store_artifact(
         self,
@@ -111,14 +134,18 @@ class TailorExportService:
         record_idx = len(stored_records)
         stored_records.append((attachment.id, None))
 
-        file_key = self.object_storage.upload_file(
-            content_bytes=content_bytes,
-            filename=filename,
-            content_type=content_type,
-            user_id=user_id,
-        )
+        try:
+            file_key = self.object_storage.upload_file(
+                content_bytes=content_bytes,
+                filename=filename,
+                content_type=content_type,
+                user_id=user_id,
+            )
+        except Exception as exc:
+            raise ExportStorageError("Failed to upload export artifact.") from exc
+
         if not file_key:
-            raise RuntimeError("Object storage did not return a file key.")
+            raise ExportStorageError("Object storage did not return a file key.")
 
         stored_records[record_idx] = (attachment.id, file_key)
         self.storage.finalize_attachment(
@@ -199,7 +226,7 @@ class TailorExportService:
                 stored_records,
             )
             pdf_att_id: Optional[str] = None
-            if fit.pdf_bytes is not None:
+            if fit.pdf_bytes:
                 pdf_att_id = self._store_artifact(
                     uid,
                     fit.pdf_bytes,
@@ -232,8 +259,12 @@ class TailorExportService:
             if created_export_id:
                 try:
                     self.storage.tailor.delete_export(uid, created_export_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "Export rollback failed deleting export %s: %s",
+                        created_export_id,
+                        exc,
+                    )
             for att_id, f_key in reversed(stored_records):
                 self._cleanup_stored_attachment(uid, att_id, f_key)
             raise

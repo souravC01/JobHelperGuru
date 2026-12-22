@@ -18,6 +18,7 @@ from backend.routers import tailor as tailor_router
 from backend.services.export_service import build_export_filename
 from backend.services.pdf_renderer import (
     LibreOfficeUnavailableError,
+    PdfConversionError,
     PdfLayoutMetrics,
     PdfRenderResult,
 )
@@ -518,7 +519,9 @@ def test_export_rollback_on_upload_failure_leaves_zero_orphans(two_users, monkey
     def fail_on_pdf_upload(content_bytes, filename, content_type=None, user_id=None):
         call_count["n"] += 1
         if filename.endswith(".pdf"):
-            raise RuntimeError("Simulated R2 outage on PDF upload")
+            raise RuntimeError(
+                "Simulated R2 outage on bucket=prod-secret-bucket endpoint=https://secret.r2.internal"
+            )
         return original_upload(
             content_bytes=content_bytes,
             filename=filename,
@@ -530,6 +533,9 @@ def test_export_rollback_on_upload_failure_leaves_zero_orphans(two_users, monkey
 
     resp = client.post(f"/api/tailor/drafts/{draft_id}/export", headers=alpha)
     assert resp.status_code == 503, resp.text
+    assert resp.json()["detail"] == "Storage service temporarily unavailable."
+    assert "prod-secret-bucket" not in resp.text
+    assert "secret.r2.internal" not in resp.text
     assert call_count["n"] == 2
 
     # Zero tailored_exports rows created
@@ -718,7 +724,9 @@ def test_build_export_filename_and_quota_and_db_rollback(two_users, monkeypatch)
         headers=alpha,
         json={"application_id": owned_app.id},
     )
-    assert fail_resp.status_code == 503, fail_resp.text
+    assert fail_resp.status_code == 500, fail_resp.text
+    assert fail_resp.json()["detail"] == "Internal server error."
+    assert "Simulated DB failure" not in fail_resp.text
     assert main.storage.tailor.list_exports(alpha_user["id"]) == []
     with main.storage._get_cursor() as cur:
         cur.execute(
@@ -729,3 +737,42 @@ def test_build_export_filename_and_quota_and_db_rollback(two_users, monkeypatch)
     root = Path(main.object_storage.root)
     leftover = [p for p in root.rglob("*") if p.is_file()] if root.exists() else []
     assert leftover == []
+
+    # PdfConversionError returns generic HTTP 500 without leaking internal paths or stderr
+    def broken_pdf_renderer(docx_bytes, margin_top_in, margin_bottom_in):
+        raise PdfConversionError(
+            "soffice crashed at /tmp/jhg-lo-secret/input.docx: internal stderr trace"
+        )
+
+    monkeypatch.setattr(tailor_router, "_get_pdf_renderer", lambda: broken_pdf_renderer)
+    for path in (
+        f"/api/tailor/drafts/{draft_id}/preview",
+        f"/api/tailor/drafts/{draft_id}/export",
+    ):
+        err_resp = client.post(path, headers=alpha)
+        assert err_resp.status_code == 500, err_resp.text
+        assert err_resp.json()["detail"] == "PDF rendering failed. Please try again or export DOCX."
+        assert "/tmp/jhg-lo-secret" not in err_resp.text
+        assert "internal stderr trace" not in err_resp.text
+
+    # Empty 0-byte PDF output is never persisted as an active PDF attachment
+    def empty_pdf_renderer(docx_bytes, margin_top_in, margin_bottom_in):
+        return PdfRenderResult(
+            pdf_bytes=b"",
+            metrics=PdfLayoutMetrics(
+                page_count=1,
+                fill_ratio=0.90,
+                min_y_pt=85.0,
+                max_y_pt=771.84,
+                page_height_pt=792.0,
+                text_char_count=1000,
+            ),
+        )
+
+    monkeypatch.setattr(tailor_router, "_get_pdf_renderer", lambda: empty_pdf_renderer)
+    zero_pdf_resp = client.post(f"/api/tailor/drafts/{draft_id}/export", headers=alpha)
+    assert zero_pdf_resp.status_code == 200, zero_pdf_resp.text
+    zero_pdf_body = zero_pdf_resp.json()
+    assert zero_pdf_body["pdf_available"] is False
+    assert zero_pdf_body["export"]["pdf_attachment_id"] is None
+    assert zero_pdf_body["pdf_download_url"] is None
