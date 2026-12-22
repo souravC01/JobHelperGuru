@@ -8,6 +8,7 @@ from backend.models_tailor import JobPosting, RequirementCategory
 from backend.routers.auth import get_current_user
 from backend.services.ai_engine import UpstreamAIError
 from backend.services.document_parser import normalize_safe_http_url
+from backend.services.export_service import TailorExportService
 from backend.services.outbound_http import (
     OutboundPolicy,
     SSRFBlockedError,
@@ -54,6 +55,11 @@ class RequirementItemUpdateRequest(BaseModel):
 def _get_storage():
     from backend import main
     return main.storage
+
+
+def _get_object_storage():
+    from backend import main
+    return main.object_storage
 
 
 def _get_scraper():
@@ -177,7 +183,9 @@ def get_job(job_id: str, current_user: User = Depends(get_current_user)):
 @router.delete("/{job_id}")
 def delete_job(job_id: str, current_user: User = Depends(get_current_user)):
     storage = _get_storage()
-    if not storage.jobs.delete_posting(current_user.id, job_id):
+    if not TailorExportService(storage, _get_object_storage()).delete_job_with_cleanup(
+        current_user.id, job_id
+    ):
         raise HTTPException(status_code=404, detail="Job posting not found.")
     return {"success": True}
 

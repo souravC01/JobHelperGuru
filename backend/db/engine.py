@@ -59,6 +59,12 @@ class DatabaseEngine:
             self.db_path = db_path
             if db_path != ":memory:":
                 Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+                init_conn = sqlite3.connect(self.db_path, timeout=30.0)
+                try:
+                    init_conn.execute("PRAGMA busy_timeout = 30000;")
+                    init_conn.execute("PRAGMA journal_mode = WAL;")
+                finally:
+                    init_conn.close()
 
     @contextmanager
     def cursor(self):
@@ -112,9 +118,8 @@ class DatabaseEngine:
             conn = sqlite3.connect(self.db_path, timeout=30.0)
             try:
                 conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 30000;")
                 conn.execute("PRAGMA foreign_keys = ON;")
-                if self.db_path != ":memory:":
-                    conn.execute("PRAGMA journal_mode = WAL;")
                 with conn:
                     cur = conn.cursor()
                     yield cur
@@ -133,9 +138,8 @@ class DatabaseEngine:
         try:
             conn.row_factory = sqlite3.Row
             conn.isolation_level = None
+            conn.execute("PRAGMA busy_timeout = 30000;")
             conn.execute("PRAGMA foreign_keys = ON;")
-            if self.db_path != ":memory:":
-                conn.execute("PRAGMA journal_mode = WAL;")
             cur = conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:

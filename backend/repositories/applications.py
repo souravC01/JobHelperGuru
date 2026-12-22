@@ -1,7 +1,7 @@
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from backend.db.engine import DatabaseEngine
 from backend.models import (
@@ -13,6 +13,7 @@ from backend.models import (
 from backend.repositories.base import (
     canonical_posting_url,
     require_user_id,
+    row_get,
     utc_now_iso,
 )
 from backend.repositories.settings import SettingsRepository
@@ -31,6 +32,7 @@ UPDATABLE_APPLICATION_COLUMNS = frozenset({
     "follow_up_date",
     "notes",
     "best_resume_id",
+    "tailored_export_id",
 })
 
 
@@ -62,6 +64,7 @@ def _row_to_application(row: Any) -> Application:
         follow_up_date=row["follow_up_date"] or "",
         notes=row["notes"] or "",
         best_resume_id=row["best_resume_id"],
+        tailored_export_id=row_get(row, "tailored_export_id"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -87,6 +90,17 @@ class ApplicationsRepository:
         else:
             user_settings = self.settings_repo.get_global_settings_unscoped()
         return user_settings.default_follow_up_days if user_settings else 7
+
+    def _tailored_export_exists(
+        self, cursor: Any, user_id: str, export_id: str
+    ) -> bool:
+        cursor.execute(
+            self.engine.format_sql(
+                "SELECT 1 FROM tailored_exports WHERE id = ? AND user_id = ? LIMIT 1"
+            ),
+            (export_id, user_id),
+        )
+        return cursor.fetchone() is not None
 
     def _find_existing(
         self,
@@ -170,6 +184,10 @@ class ApplicationsRepository:
         app_data: ApplicationCreate,
         user_id: Optional[str],
     ) -> Application:
+        tailored_export_id = app_data.tailored_export_id
+        if isinstance(tailored_export_id, str):
+            tailored_export_id = tailored_export_id.strip() or None
+
         existing = self._find_existing(
             app_data.url, app_data.company, app_data.role, user_id=user_id
         )
@@ -219,6 +237,8 @@ class ApplicationsRepository:
                 "notes": app_data.notes if app_data.notes else existing.notes,
                 "best_resume_id": app_data.best_resume_id or existing.best_resume_id,
             }
+            if tailored_export_id:
+                updates["tailored_export_id"] = tailored_export_id
             updated = self._update(existing.id, updates, user_id=user_id)
             return updated if updated else existing
 
@@ -251,13 +271,16 @@ class ApplicationsRepository:
                     pass
 
         with self.engine.cursor() as cursor:
+            if tailored_export_id and user_id is not None:
+                if not self._tailored_export_exists(cursor, user_id, tailored_export_id):
+                    raise ValueError("Tailored export not found for user.")
             cursor.execute(
                 self.engine.format_sql(
                     "INSERT INTO applications ("
                     "id, user_id, company, role, status, location, salary, url, canonical_url, "
                     "required_skills, ats_keywords, date_added, application_date, "
-                    "follow_up_date, notes, best_resume_id, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    "follow_up_date, notes, best_resume_id, tailored_export_id, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 (
                     app_id,
@@ -276,6 +299,7 @@ class ApplicationsRepository:
                     follow_up_date,
                     app_data.notes or "",
                     app_data.best_resume_id,
+                    tailored_export_id,
                     now,
                     now,
                 ),
@@ -296,6 +320,7 @@ class ApplicationsRepository:
             follow_up_date=follow_up_date,
             notes=app_data.notes or "",
             best_resume_id=app_data.best_resume_id,
+            tailored_export_id=tailored_export_id,
             created_at=now,
             updated_at=now,
         )
@@ -356,6 +381,13 @@ class ApplicationsRepository:
         if "url" in update_dict:
             update_dict["canonical_url"] = canonical_posting_url(update_dict["url"])
 
+        if "tailored_export_id" in update_dict and isinstance(
+            update_dict["tailored_export_id"], str
+        ):
+            update_dict["tailored_export_id"] = (
+                update_dict["tailored_export_id"].strip() or None
+            )
+
         new_status = update_dict.get("status")
         if new_status in (ApplicationStatus.APPLIED, ApplicationStatus.APPLIED.value):
             effective_app_date = existing.application_date
@@ -406,7 +438,11 @@ class ApplicationsRepository:
         else:
             query = f"UPDATE applications SET {', '.join(fields)} WHERE id = ?"
 
+        export_id_to_check = update_dict.get("tailored_export_id")
         with self.engine.cursor() as cursor:
+            if export_id_to_check and user_id is not None:
+                if not self._tailored_export_exists(cursor, user_id, export_id_to_check):
+                    raise ValueError("Tailored export not found for user.")
             cursor.execute(self.engine.format_sql(query), tuple(values))
 
         return self._get(app_id, user_id=user_id)
@@ -469,6 +505,33 @@ class ApplicationsRepository:
         user_id: Optional[str] = None,
     ) -> bool:
         return self._delete(app_id, require_user_id(user_id))
+
+    def clear_tailored_export_references(
+        self,
+        user_id: str,
+        export_ids: Sequence[str],
+    ) -> int:
+        uid = require_user_id(user_id)
+        clean_ids = list(
+            dict.fromkeys(
+                eid.strip()
+                for eid in export_ids
+                if isinstance(eid, str) and eid.strip()
+            )
+        )
+        if not clean_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in clean_ids)
+        now = utc_now_iso()
+        with self.engine.cursor() as cursor:
+            cursor.execute(
+                self.engine.format_sql(
+                    f"UPDATE applications SET tailored_export_id = NULL, updated_at = ? "
+                    f"WHERE user_id = ? AND tailored_export_id IN ({placeholders})"
+                ),
+                (now, uid, *clean_ids),
+            )
+            return int(cursor.rowcount or 0)
 
     # --- Explicit Unscoped Legacy/Admin Methods ---
     def find_existing_application_unscoped(

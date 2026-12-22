@@ -1,21 +1,39 @@
+import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from backend.models import User
+from backend.models import Application, ApplicationStatus, User
 from backend.models_tailor import (
     ApplicationAnswer,
     CoverLetterDraftV3,
     SectionName,
     TailoredDraft,
+    TailoredExport,
     TemplateId,
 )
 from backend.routers.auth import get_current_user
 from backend.services.ai_engine import UpstreamAIError
+from backend.services.export_service import (
+    DEFAULT_MAX_USER_STORAGE_BYTES,
+    ExportStorageError,
+    PDF_MEDIA_TYPE,
+    TailorExportService,
+)
 from backend.services.outreach_v3 import OutreachV3Service
+from backend.services.page_fitter import ExportBlockedError
+from backend.services.pdf_renderer import (
+    LibreOfficeUnavailableError,
+    PdfConversionError,
+    render_docx_to_pdf,
+)
 from backend.services.rate_limiter import RateLimiter
+from backend.services.resume_files import format_content_disposition
+from backend.services.resume_templates import list_template_metadata
 from backend.services.tailoring import TailoringService, draft_has_bullet
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/tailor", tags=["tailor"])
 
@@ -52,9 +70,44 @@ class ApplicationAnswerRequest(BaseModel):
     tone: str = Field(default="professional", max_length=40)
 
 
+class PreviewRequest(BaseModel):
+    template_id: Optional[TemplateId] = None
+
+
+class ExportDraftRequest(BaseModel):
+    template_id: Optional[TemplateId] = None
+    application_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class LinkApplicationRequest(BaseModel):
+    application_id: Optional[str] = Field(default=None, max_length=128)
+    status: ApplicationStatus = ApplicationStatus.WISHLIST
+
+
 def _get_storage():
     from backend import main
     return main.storage
+
+
+def _get_object_storage():
+    from backend import main
+    return main.object_storage
+
+
+def _get_max_user_storage_bytes() -> int:
+    from backend import main
+    return int(getattr(main, "MAX_USER_STORAGE_BYTES", DEFAULT_MAX_USER_STORAGE_BYTES))
+
+
+def _get_pdf_renderer():
+    def _render(docx_bytes: bytes, margin_top_in: float, margin_bottom_in: float):
+        return render_docx_to_pdf(
+            docx_bytes,
+            margin_top_in=margin_top_in,
+            margin_bottom_in=margin_bottom_in,
+        )
+
+    return _render
 
 
 def _get_ai_engine(user_id: str):
@@ -84,6 +137,19 @@ def _check_answer_write_rate_limit(storage: Any, user_id: str) -> None:
         raise HTTPException(
             status_code=429,
             detail="Too many application answer requests. Please wait before retrying.",
+            headers={"Retry-After": str(int(retry_after))},
+        )
+
+
+def _check_export_rate_limit(storage: Any, user_id: str) -> None:
+    limiter = RateLimiter(storage)
+    allowed, _, retry_after = limiter.check(
+        "user_export_ops", user_id, limit=20, window_seconds=60
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many export or preview operations requested. Please wait before retrying.",
             headers={"Retry-After": str(int(retry_after))},
         )
 
@@ -122,6 +188,20 @@ def _tailoring_service(storage: Any) -> TailoringService:
 
 def _outreach_service(storage: Any) -> OutreachV3Service:
     return OutreachV3Service(storage.vault, storage.jobs, storage.tailor)
+
+
+def _export_service(storage: Any) -> TailorExportService:
+    return TailorExportService(
+        storage,
+        _get_object_storage(),
+        max_user_storage_bytes=_get_max_user_storage_bytes(),
+        pdf_renderer=_get_pdf_renderer(),
+    )
+
+
+@router.get("/templates")
+def list_templates():
+    return list_template_metadata()
 
 
 @router.post("/drafts", response_model=TailoredDraft)
@@ -167,7 +247,7 @@ def get_draft(draft_id: str, current_user: User = Depends(get_current_user)):
 @router.delete("/drafts/{draft_id}")
 def delete_draft(draft_id: str, current_user: User = Depends(get_current_user)):
     storage = _get_storage()
-    if not storage.tailor.delete_draft(current_user.id, draft_id):
+    if not _export_service(storage).delete_draft_with_cleanup(current_user.id, draft_id):
         raise HTTPException(status_code=404, detail="Tailored draft not found.")
     return {"success": True}
 
@@ -449,3 +529,213 @@ def list_answers(
         return service.list_answers(current_user.id, draft_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/drafts/{draft_id}/preview")
+def preview_draft(
+    draft_id: str,
+    format: Literal["pdf", "meta"] = "pdf",
+    req: Optional[PreviewRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+):
+    storage = _get_storage()
+    if storage.tailor.get_draft(current_user.id, draft_id) is None:
+        raise HTTPException(status_code=404, detail="Tailored draft not found.")
+
+    _check_export_rate_limit(storage, current_user.id)
+    service = _export_service(storage)
+    try:
+        fit = service.preview_draft(
+            current_user.id,
+            draft_id,
+            template_id=req.template_id if req is not None else None,
+        )
+    except HTTPException:
+        raise
+    except ExportBlockedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_type": "export_blocked",
+                "message": str(exc),
+                "export_readiness": exc.readiness.model_dump(),
+            },
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except PdfConversionError:
+        logger.exception("PDF preview conversion failed for draft %s", draft_id)
+        raise HTTPException(
+            status_code=500,
+            detail="PDF rendering failed. Please try again or export DOCX.",
+        )
+    except Exception:
+        logger.exception("Unexpected error during draft preview for draft %s", draft_id)
+        raise HTTPException(status_code=500, detail="Internal server error.")
+
+    if format == "meta":
+        return {
+            "template_id": fit.template_id,
+            "page_count": fit.page_count,
+            "fill_ratio": fit.fill_ratio,
+            "pdf_available": fit.pdf_available,
+            "estimated_only": fit.estimated_only,
+            "adjustments": fit.adjustments,
+            "trimmed_bullet_ids": fit.trimmed_bullet_ids,
+            "can_expand_from_vault": fit.can_expand_from_vault,
+            "suggested_vault_entry_ids": fit.suggested_vault_entry_ids,
+        }
+
+    if not fit.pdf_bytes:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_type": "pdf_renderer_unavailable",
+                "message": (
+                    "Headless LibreOffice is required for PDF preview. "
+                    "You can still export DOCX."
+                ),
+            },
+        )
+
+    return Response(
+        content=fit.pdf_bytes,
+        media_type=PDF_MEDIA_TYPE,
+        headers={
+            "X-Page-Count": str(fit.page_count),
+            "X-Fill-Ratio": f"{fit.fill_ratio:.4f}",
+            "X-Template-Id": fit.template_id,
+            "X-Trimmed-Bullets": str(len(fit.trimmed_bullet_ids)),
+            "Access-Control-Expose-Headers": (
+                "X-Page-Count, X-Fill-Ratio, X-Template-Id, X-Trimmed-Bullets"
+            ),
+        },
+    )
+
+
+@router.post("/drafts/{draft_id}/export")
+def export_draft(
+    draft_id: str,
+    req: Optional[ExportDraftRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+):
+    storage = _get_storage()
+    if storage.tailor.get_draft(current_user.id, draft_id) is None:
+        raise HTTPException(status_code=404, detail="Tailored draft not found.")
+
+    _check_export_rate_limit(storage, current_user.id)
+    service = _export_service(storage)
+    try:
+        return service.export_draft(
+            current_user.id,
+            draft_id,
+            template_id=req.template_id if req is not None else None,
+            application_id=req.application_id if req is not None else None,
+        )
+    except HTTPException:
+        raise
+    except ExportBlockedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_type": "export_blocked",
+                "message": str(exc),
+                "export_readiness": exc.readiness.model_dump(),
+            },
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except PdfConversionError:
+        logger.exception("PDF export conversion failed for draft %s", draft_id)
+        raise HTTPException(
+            status_code=500,
+            detail="PDF rendering failed. Please try again or export DOCX.",
+        )
+    except ExportStorageError:
+        logger.exception("Storage error during draft export for draft %s", draft_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Storage service temporarily unavailable.",
+        )
+    except Exception:
+        logger.exception("Unexpected error during draft export for draft %s", draft_id)
+        raise HTTPException(status_code=500, detail="Internal server error.")
+
+
+@router.get("/drafts/{draft_id}/exports", response_model=List[TailoredExport])
+def list_draft_exports(
+    draft_id: str,
+    current_user: User = Depends(get_current_user),
+):
+    storage = _get_storage()
+    if storage.tailor.get_draft(current_user.id, draft_id) is None:
+        raise HTTPException(status_code=404, detail="Tailored draft not found.")
+    return storage.tailor.list_exports(current_user.id, draft_id=draft_id)
+
+
+@router.get("/exports", response_model=List[TailoredExport])
+def list_all_exports(current_user: User = Depends(get_current_user)):
+    storage = _get_storage()
+    return storage.tailor.list_exports(current_user.id)
+
+
+@router.get("/exports/{export_id}/download")
+def download_export(
+    export_id: str,
+    format: Literal["docx", "pdf"] = "docx",
+    current_user: User = Depends(get_current_user),
+):
+    storage = _get_storage()
+    service = _export_service(storage)
+    try:
+        file_bytes, filename, media_type = service.download_export(
+            current_user.id,
+            export_id,
+            format,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except LibreOfficeUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error_type": "pdf_renderer_unavailable",
+                "message": str(exc),
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return Response(
+        content=file_bytes,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": format_content_disposition(filename),
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
+
+
+@router.post("/exports/{export_id}/link-application", response_model=Application)
+def link_export_to_application(
+    export_id: str,
+    req: Optional[LinkApplicationRequest] = Body(default=None),
+    current_user: User = Depends(get_current_user),
+):
+    storage = _get_storage()
+    service = _export_service(storage)
+    try:
+        return service.link_to_application(
+            current_user.id,
+            export_id,
+            application_id=req.application_id if req is not None else None,
+            status=req.status if req is not None else ApplicationStatus.WISHLIST,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

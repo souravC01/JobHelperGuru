@@ -203,7 +203,8 @@ class TailorRepository:
     def _attachment_exists(self, cursor: Any, user_id: str, attachment_id: str) -> bool:
         cursor.execute(
             self.engine.format_sql(
-                "SELECT id FROM attachments WHERE id = ? AND user_id = ? LIMIT 1"
+                "SELECT id FROM attachments WHERE id = ? AND user_id = ? "
+                "AND deletion_state = 'active' LIMIT 1"
             ),
             (attachment_id, user_id),
         )
@@ -538,6 +539,17 @@ class TailorRepository:
                     (uid,),
                 )
             return [_row_to_export(row) for row in cursor.fetchall()]
+
+    def delete_export(self, user_id: str, export_id: str) -> bool:
+        uid = require_user_id(user_id)
+        with self.engine.cursor() as cursor:
+            cursor.execute(
+                self.engine.format_sql(
+                    "DELETE FROM tailored_exports WHERE id = ? AND user_id = ?"
+                ),
+                (export_id, uid),
+            )
+            return cursor.rowcount > 0
 
     # --- Application Answers ---
     def create_answer(
