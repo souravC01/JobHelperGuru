@@ -1106,3 +1106,11 @@ def test_local_short_circuits_and_500_vs_502_error_isolation(two_users, monkeypa
     assert "sk-secret-key-99999" not in ai_err_cl.text
     assert "[REDACTED]" in ai_err_cl.json()["detail"]["message"]
 
+    # 6. Unmatched /api/... paths containing URL-encoded slashes/colons return 404 (not 500 on Windows SPAStaticFiles)
+    bad_path = client.get(
+        "/api/v3/jobs/https%3A%2F%2Fjob-boards.greenhouse.io%2Faffirm%2Fjobs%2F8234910003",
+        headers=alpha,
+    )
+    assert bad_path.status_code == 404
+
+

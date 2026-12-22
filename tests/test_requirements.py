@@ -814,4 +814,15 @@ def test_compute_vault_gap_summary_avoids_ambiguous_prose_and_overlapping_taxono
     assert by_id["r_java_js"].matched_skills == ["Java", "JavaScript"]
     assert by_id["r_java_js"].missing_skills == []
 
+    # Singular/plural duplicates between LLM req.skills and taxonomy are collapsed
+    plural_req = PostingRequirement(
+        id="r_code_review",
+        category="required",
+        interpretation="Provide feedback to engineers through code reviews and APIs",
+        skills=["code review", "API"],
+    )
+    plural_gaps = compute_vault_gap_summary([plural_req], _make_snapshot(facts=[]))
+    assert len(plural_gaps) == 1
+    assert plural_gaps[0].missing_skills == ["API", "code review"]
+
 

@@ -244,9 +244,34 @@ def _find_taxonomy_spans(text: str, skill: str) -> List[tuple[int, int]]:
     return spans
 
 
+def _is_plural_duplicate(candidate_cf: str, seen: Set[str]) -> bool:
+    if candidate_cf in seen:
+        return True
+    if (
+        len(candidate_cf) >= 4
+        and candidate_cf.endswith("s")
+        and not candidate_cf.endswith(("ss", "us", "is"))
+        and candidate_cf[:-1] in seen
+    ):
+        return True
+    if (
+        len(candidate_cf) >= 3
+        and not candidate_cf.endswith("s")
+        and f"{candidate_cf}s" in seen
+    ):
+        return True
+    return False
+
+
 def _extract_target_skills(req: PostingRequirement) -> List[str]:
-    skills = _clean_skills(req.skills)
-    seen = {s.casefold() for s in skills}
+    skills: List[str] = []
+    seen: Set[str] = set()
+    for skill in _clean_skills(req.skills):
+        cf = skill.casefold()
+        if _is_plural_duplicate(cf, seen):
+            continue
+        seen.add(cf)
+        skills.append(skill)
 
     matched_spans: List[tuple[str, List[tuple[int, int]]]] = []
     all_spans: List[tuple[int, int]] = []
@@ -257,7 +282,8 @@ def _extract_target_skills(req: PostingRequirement) -> List[str]:
             all_spans.extend(spans)
 
     for tax_skill, spans in matched_spans:
-        if tax_skill.casefold() in seen:
+        tax_cf = tax_skill.casefold()
+        if _is_plural_duplicate(tax_cf, seen):
             continue
         has_independent_span = any(
             not any(
@@ -269,7 +295,7 @@ def _extract_target_skills(req: PostingRequirement) -> List[str]:
             for start, end in spans
         )
         if has_independent_span:
-            seen.add(tax_skill.casefold())
+            seen.add(tax_cf)
             skills.append(tax_skill)
 
     return skills

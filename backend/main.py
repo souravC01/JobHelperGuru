@@ -913,11 +913,13 @@ class SPAStaticFiles(StaticFiles):
     """
 
     async def get_response(self, path: str, scope):
+        normalized_path = path.replace("\\", "/").lstrip("/")
+        if normalized_path.startswith("api/") or normalized_path == "api":
+            raise StarletteHTTPException(status_code=404)
         try:
             return await super().get_response(path, scope)
         except (HTTPException, StarletteHTTPException) as ex:
-            normalized_path = path.replace("\\", "/").lstrip("/")
-            if ex.status_code == 404 and not normalized_path.startswith("api/") and normalized_path != "api":
+            if ex.status_code == 404:
                 index_path = Path(self.directory) / "index.html"
                 if index_path.is_file():
                     return FileResponse(str(index_path))
