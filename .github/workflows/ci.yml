@@ -158,7 +158,16 @@ jobs:
           context: .
           file: Dockerfile.cloudrun
           push: false
+          load: true
           tags: jobhelperguru-backend:ci-test
+
+      - name: Verify LibreOffice, Fonts, and 5-Template 1-Page PDF Rendering inside Container
+        run: |
+          docker run --rm \
+            -e REQUIRE_LIBREOFFICE=1 \
+            -v "${{ github.workspace }}/tests:/app/tests:ro" \
+            jobhelperguru-backend:ci-test \
+            sh -c "soffice --version && fc-list : family | grep -qi 'Liberation Sans' && fc-list : family | grep -qi 'Liberation Serif' && python -m tests.test_libreoffice_integration"
 
   ci-success:
     name: CI Pipeline Passed
