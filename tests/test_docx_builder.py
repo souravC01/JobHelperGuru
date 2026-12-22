@@ -545,3 +545,89 @@ def test_layout_override_applies_margins_font_and_spacing():
         t.alignment == WD_TAB_ALIGNMENT.RIGHT and t.position.inches == pytest.approx(7.30, abs=0.02)
         for t in tabs
     )
+
+
+def test_xml_control_chars_stray_tabs_and_unicode_url_sanitized():
+    dirty_contact = VaultContactProfile(
+        full_name="Sourav\x00\tChandhok\x0b",
+        phone="555-123-4567\x0c",
+        email="sourav@example.com",
+        location="Toronto,\tON\x1f",
+        portfolio_url="https://sourav.dev/posts/resume\u2014builder?v=1\u20132#top\u20141",
+    )
+    dirty_sections = DraftSections(
+        work=[
+            DraftSectionEntry(
+                entry_id="w-dirty",
+                kind="work",
+                title="Senior\tEngineer\x00",
+                organization="Cloud\x0bScale\tInc\x0c",
+                location="Toronto\tON\x7f",
+                start_date="May\t2024",
+                end_date="",
+                is_current=True,
+                bullets=[
+                    DraftBullet(
+                        id="b-dirty",
+                        text="Built\x00 resilient\x0b APIs\x0c\tusing FastAPI \u2014 cutting latency by 40%.",
+                        bold_spans=["FastAPI", "40%"],
+                    )
+                ],
+            )
+        ],
+        projects=[
+            DraftSectionEntry(
+                entry_id="p-dirty",
+                kind="project",
+                title="Resume\x00Engine",
+                project_url="https://github.com/sourav/resume\u2014engine",
+                bullets=[
+                    DraftBullet(
+                        id="pb-dirty",
+                        text="Rendered ATS\x0c DOCX files cleanly.",
+                    )
+                ],
+            )
+        ],
+    )
+
+    docx_bytes = build_resume_docx(dirty_sections, dirty_contact, template_id="classic_ats")
+    doc = docx.Document(io.BytesIO(docx_bytes))
+
+    # Zero literal em-dash or en-dash across ALL XML and .rels parts in the zip archive
+    xml_blob = _read_all_zip_xml(docx_bytes)
+    assert "\u2014" not in xml_blob
+    assert "\u2013" not in xml_blob
+
+    # Control characters stripped cleanly without crashing python-docx
+    name_p = doc.paragraphs[0]
+    assert name_p.text == "Sourav Chandhok"
+    # Styled run emits both w:sz and w:szCs (16pt -> 32 half-points)
+    name_rPr = name_p.runs[0]._r.find(f"{{{W_NS}}}rPr")
+    assert name_rPr is not None
+    assert name_rPr.find(f"{{{W_NS}}}sz").get(f"{{{W_NS}}}val") == "32"
+    assert name_rPr.find(f"{{{W_NS}}}szCs").get(f"{{{W_NS}}}val") == "32"
+
+    # Embedded tabs in title/organization/location replaced with spaces so ONLY the date tab stop exists
+    work_header = next(p for p in doc.paragraphs if "Senior Engineer" in p.text)
+    assert work_header.text.count("\t") == 1
+    assert work_header.text.endswith("\tMay 2024 - Present")
+    tabs = list(work_header.paragraph_format.tab_stops)
+    assert any(
+        t.alignment == WD_TAB_ALIGNMENT.RIGHT and t.position.inches == pytest.approx(7.50, abs=0.02)
+        for t in tabs
+    )
+
+    # Bullet text cleaned of control chars and tabs while preserving bold spans
+    bullet_p = next(p for p in doc.paragraphs if "Built resilient APIs" in p.text)
+    assert "\x00" not in bullet_p.text
+    assert "\x0b" not in bullet_p.text
+    assert "\x0c" not in bullet_p.text
+    assert "\t" not in bullet_p.text
+    assert "FastAPI" in [r.text for r in bullet_p.runs if r.bold]
+
+    # Non-ASCII URL characters percent-encoded in hyperlink relationships
+    links = dict(_collect_hyperlinks(doc))
+    assert links["Portfolio"] == "https://sourav.dev/posts/resume%E2%80%94builder?v=1%E2%80%932#top%E2%80%941"
+    assert links["Link"] == "https://github.com/sourav/resume%E2%80%94engine"
+

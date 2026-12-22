@@ -1,5 +1,7 @@
 import io
+import re
 from typing import List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import docx
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
@@ -25,13 +27,20 @@ from backend.services.resume_templates import (
 )
 
 MAX_BOLD_SPANS_PER_BULLET = 4
+_XML_ILLEGAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _clean_text(value: Optional[str]) -> str:
     if not value:
         return ""
     cleaned = sanitize_dashes(str(value))
-    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = _XML_ILLEGAL_CONTROL_RE.sub("", cleaned)
+    cleaned = (
+        cleaned.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+    )
     return cleaned.strip()
 
 
@@ -72,7 +81,18 @@ def _add_styled_run(
     run.bold = bold
     run.italic = italic
     run.underline = underline
-    _set_rfonts(run._r.get_or_add_rPr(), font_family)
+    rPr = run._r.get_or_add_rPr()
+    _set_rfonts(rPr, font_family)
+    sz_half_pt = str(int(round(size_pt * 2)))
+    szCs = rPr.find(qn("w:szCs"))
+    if szCs is None:
+        szCs = OxmlElement("w:szCs")
+        sz_elem = rPr.find(qn("w:sz"))
+        if sz_elem is not None:
+            rPr.insert(list(rPr).index(sz_elem) + 1, szCs)
+        else:
+            rPr.append(szCs)
+    szCs.set(qn("w:val"), sz_half_pt)
     return run
 
 
@@ -113,6 +133,35 @@ def _add_bottom_border(
     pPr.insert(insert_idx, pBdr)
 
 
+def _prepare_safe_hyperlink_url(raw_url: Optional[str]) -> Optional[str]:
+    safe_url = normalize_safe_http_url(raw_url)
+    if not safe_url:
+        return None
+    parsed = urlsplit(safe_url)
+    safe_netloc = parsed.netloc
+    try:
+        safe_netloc.encode("ascii")
+    except UnicodeEncodeError:
+        host = parsed.hostname or ""
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return None
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = quote(parsed.username, safe="!$&'()*+,;=%")
+            if parsed.password is not None:
+                userinfo += ":" + quote(parsed.password, safe="!$&'()*+,;=%")
+            userinfo += "@"
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        safe_netloc = f"{userinfo}{ascii_host}{port}"
+
+    encoded_path = quote(parsed.path, safe="/:@!$&'()*+,;=-._~%")
+    encoded_query = quote(parsed.query, safe="/?:@!$&'()*+,;=-._~%")
+    encoded_fragment = quote(parsed.fragment, safe="/?:@!$&'()*+,;=-._~%")
+    return urlunsplit((parsed.scheme, safe_netloc, encoded_path, encoded_query, encoded_fragment))
+
+
 def _add_hyperlink(
     paragraph,
     display_text: str,
@@ -123,8 +172,8 @@ def _add_hyperlink(
     color_hex: str,
     bold: bool = False,
 ) -> bool:
-    safe_url = normalize_safe_http_url(raw_url)
-    if not safe_url:
+    encoded_url = _prepare_safe_hyperlink_url(raw_url)
+    if not encoded_url:
         return False
 
     clean_label = _clean_text(display_text)
@@ -132,7 +181,7 @@ def _add_hyperlink(
         return False
 
     r_id = paragraph.part.relate_to(
-        safe_url,
+        encoded_url,
         RELATIONSHIP_TYPE.HYPERLINK,
         is_external=True,
     )
@@ -301,7 +350,7 @@ def _render_header(
         ("GitHub", contact.github_url),
         ("Portfolio", contact.portfolio_url),
     ):
-        safe_url = normalize_safe_http_url(raw_url)
+        safe_url = _prepare_safe_hyperlink_url(raw_url)
         if safe_url:
             contact_items.append(("link", label, safe_url))
 
@@ -676,7 +725,7 @@ def _render_projects_section(
                 bold=not title,
             )
 
-        safe_project_url = normalize_safe_http_url(entry.project_url)
+        safe_project_url = _prepare_safe_hyperlink_url(entry.project_url)
         if safe_project_url:
             if title or organization:
                 _add_styled_run(
