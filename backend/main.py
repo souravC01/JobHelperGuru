@@ -51,6 +51,8 @@ from backend.services.outbound_http import SSRFBlockedError
 
 from backend.routers.auth import router as auth_router, get_current_user, get_optional_user, set_storage_service
 from backend.routers.vault import router as vault_router
+from backend.routers.jobs import router as jobs_router
+from backend.routers.tailor import router as tailor_router
 
 
 class LimitBodySizeMiddleware:
@@ -141,6 +143,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="JobHelperGuru API", version="1.0.0", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(vault_router)
+app.include_router(jobs_router)
+app.include_router(tailor_router)
 
 # Body size limit middleware
 app.add_middleware(LimitBodySizeMiddleware)
@@ -909,11 +913,13 @@ class SPAStaticFiles(StaticFiles):
     """
 
     async def get_response(self, path: str, scope):
+        normalized_path = path.replace("\\", "/").lstrip("/")
+        if normalized_path.startswith("api/") or normalized_path == "api":
+            raise StarletteHTTPException(status_code=404)
         try:
             return await super().get_response(path, scope)
         except (HTTPException, StarletteHTTPException) as ex:
-            normalized_path = path.replace("\\", "/").lstrip("/")
-            if ex.status_code == 404 and not normalized_path.startswith("api/") and normalized_path != "api":
+            if ex.status_code == 404:
                 index_path = Path(self.directory) / "index.html"
                 if index_path.is_file():
                     return FileResponse(str(index_path))

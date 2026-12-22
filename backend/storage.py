@@ -22,8 +22,10 @@ from backend.models import (  # noqa: E402
 from backend.repositories import (  # noqa: E402
     TRACKING_QUERY_PARAMS,
     ApplicationsRepository,
+    JobsRepository,
     ResumesRepository,
     SettingsRepository,
+    TailorRepository,
     UsersRepository,
     VaultRepository,
     canonical_posting_url,
@@ -58,6 +60,8 @@ class StorageService:
         self.applications = ApplicationsRepository(self.engine, settings_repo=self.settings_repo)
         self.resumes_repo = ResumesRepository(self.engine)
         self.vault = VaultRepository(self.engine)
+        self.jobs = JobsRepository(self.engine)
+        self.tailor = TailorRepository(self.engine)
 
     @property
     def is_postgres(self) -> bool:
