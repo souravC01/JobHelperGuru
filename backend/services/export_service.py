@@ -1,9 +1,9 @@
 import logging
 import re
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 from backend.models import Application, ApplicationCreate, ApplicationStatus
-from backend.models_tailor import TemplateId
+from backend.models_tailor import TailoredExport, TemplateId
 from backend.repositories.base import require_user_id
 from backend.services.page_fitter import FitRenderResult, fit_and_render_resume
 from backend.services.pdf_renderer import LibreOfficeUnavailableError
@@ -403,3 +403,98 @@ class TailorExportService:
             tailored_export_id=export.id,
         )
         return self.storage.applications.add_application(app_create, user_id=uid)
+
+    def _delete_export_attachments_and_unlink(
+        self,
+        user_id: str,
+        exports: Sequence[TailoredExport],
+    ) -> None:
+        uid = require_user_id(user_id)
+        export_ids = [exp.id for exp in exports if exp.id]
+        attachment_ids = list(
+            dict.fromkeys(
+                att_id.strip()
+                for exp in exports
+                for att_id in (exp.docx_attachment_id, exp.pdf_attachment_id)
+                if isinstance(att_id, str) and att_id.strip()
+            )
+        )
+
+        if export_ids:
+            self.storage.applications.clear_tailored_export_references(uid, export_ids)
+
+        for att_id in attachment_ids:
+            attachment = self.storage.get_attachment(att_id, user_id=uid)
+            if attachment is None:
+                continue
+
+            try:
+                self.storage.update_attachment_deletion_state(
+                    attachment.id, "pending", user_id=uid
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Export cleanup failed marking attachment %s pending: %s",
+                    attachment.id,
+                    exc,
+                )
+
+            blob_removed = True
+            if attachment.object_key:
+                try:
+                    blob_removed = bool(
+                        self.object_storage.delete_file(
+                            attachment.object_key, user_id=uid
+                        )
+                    )
+                    if not blob_removed:
+                        logger.warning(
+                            "Export cleanup could not delete object %s for attachment %s",
+                            attachment.object_key,
+                            attachment.id,
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "Export cleanup failed deleting object %s for attachment %s: %s",
+                        attachment.object_key,
+                        attachment.id,
+                        exc,
+                    )
+                    blob_removed = False
+
+            try:
+                if blob_removed:
+                    self.storage.delete_attachment(attachment.id, user_id=uid)
+                else:
+                    self.storage.update_attachment_deletion_state(
+                        attachment.id, "failed", user_id=uid
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Export cleanup failed updating attachment %s state: %s",
+                    attachment.id,
+                    exc,
+                )
+
+    def delete_draft_with_cleanup(self, user_id: str, draft_id: str) -> bool:
+        """Delete an owned draft after unlinking applications and removing export blobs/attachments."""
+        uid = require_user_id(user_id)
+        draft = self.storage.tailor.get_draft(uid, draft_id)
+        if draft is None:
+            return False
+        exports = self.storage.tailor.list_exports(uid, draft_id=draft_id)
+        self._delete_export_attachments_and_unlink(uid, exports)
+        return self.storage.tailor.delete_draft(uid, draft_id)
+
+    def delete_job_with_cleanup(self, user_id: str, job_id: str) -> bool:
+        """Delete an owned job posting after unlinking applications and removing all export blobs/attachments."""
+        uid = require_user_id(user_id)
+        posting = self.storage.jobs.get_posting(uid, job_id)
+        if posting is None:
+            return False
+        drafts = self.storage.tailor.list_drafts(uid, job_posting_id=job_id)
+        exports: List[TailoredExport] = []
+        for draft in drafts:
+            exports.extend(self.storage.tailor.list_exports(uid, draft_id=draft.id))
+        self._delete_export_attachments_and_unlink(uid, exports)
+        return self.storage.jobs.delete_posting(uid, job_id)

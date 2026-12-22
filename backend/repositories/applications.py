@@ -1,7 +1,7 @@
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from backend.db.engine import DatabaseEngine
 from backend.models import (
@@ -505,6 +505,33 @@ class ApplicationsRepository:
         user_id: Optional[str] = None,
     ) -> bool:
         return self._delete(app_id, require_user_id(user_id))
+
+    def clear_tailored_export_references(
+        self,
+        user_id: str,
+        export_ids: Sequence[str],
+    ) -> int:
+        uid = require_user_id(user_id)
+        clean_ids = list(
+            dict.fromkeys(
+                eid.strip()
+                for eid in export_ids
+                if isinstance(eid, str) and eid.strip()
+            )
+        )
+        if not clean_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in clean_ids)
+        now = utc_now_iso()
+        with self.engine.cursor() as cursor:
+            cursor.execute(
+                self.engine.format_sql(
+                    f"UPDATE applications SET tailored_export_id = NULL, updated_at = ? "
+                    f"WHERE user_id = ? AND tailored_export_id IN ({placeholders})"
+                ),
+                (now, uid, *clean_ids),
+            )
+            return int(cursor.rowcount or 0)
 
     # --- Explicit Unscoped Legacy/Admin Methods ---
     def find_existing_application_unscoped(

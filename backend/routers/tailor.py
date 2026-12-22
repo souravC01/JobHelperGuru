@@ -247,7 +247,7 @@ def get_draft(draft_id: str, current_user: User = Depends(get_current_user)):
 @router.delete("/drafts/{draft_id}")
 def delete_draft(draft_id: str, current_user: User = Depends(get_current_user)):
     storage = _get_storage()
-    if not storage.tailor.delete_draft(current_user.id, draft_id):
+    if not _export_service(storage).delete_draft_with_cleanup(current_user.id, draft_id):
         raise HTTPException(status_code=404, detail="Tailored draft not found.")
     return {"success": True}
 

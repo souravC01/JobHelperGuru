@@ -145,6 +145,7 @@ jobs:
   docker-ci:
     name: Docker Container Build Check
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -165,9 +166,10 @@ jobs:
         run: |
           docker run --rm \
             -e REQUIRE_LIBREOFFICE=1 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
             -v "${{ github.workspace }}/tests:/app/tests:ro" \
             jobhelperguru-backend:ci-test \
-            sh -c "soffice --version && fc-list : family | grep -qi 'Liberation Sans' && fc-list : family | grep -qi 'Liberation Serif' && python -m tests.test_libreoffice_integration"
+            sh -c "soffice --version && fc-list : family | grep -qi 'Liberation Sans' && fc-list : family | grep -qi 'Liberation Serif' && fc-match Arial && fc-match Calibri && fc-match Georgia && python -m tests.test_libreoffice_integration"
 
   ci-success:
     name: CI Pipeline Passed

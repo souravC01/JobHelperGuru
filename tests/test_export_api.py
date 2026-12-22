@@ -776,3 +776,162 @@ def test_build_export_filename_and_quota_and_db_rollback(two_users, monkeypatch)
     assert zero_pdf_body["pdf_available"] is False
     assert zero_pdf_body["export"]["pdf_attachment_id"] is None
     assert zero_pdf_body["pdf_download_url"] is None
+
+
+def test_delete_draft_cleans_up_export_blobs_attachments_and_application_link(
+    two_users, monkeypatch
+):
+    client, alpha, beta = two_users
+    alpha_user = main.storage.get_user_by_email("alpha@example.test")
+    seeded = _seed_user_draft(alpha_user["id"], ready=True)
+    draft_id = seeded["draft"].id
+    monkeypatch.setattr(tailor_router, "_get_pdf_renderer", lambda: _fake_pdf_renderer)
+
+    exp_resp = client.post(f"/api/tailor/drafts/{draft_id}/export", headers=alpha)
+    assert exp_resp.status_code == 200, exp_resp.text
+    export_obj = exp_resp.json()["export"]
+    export_id = export_obj["id"]
+    docx_att_id = export_obj["docx_attachment_id"]
+    pdf_att_id = export_obj["pdf_attachment_id"]
+    assert docx_att_id and pdf_att_id
+
+    link_resp = client.post(
+        f"/api/tailor/exports/{export_id}/link-application",
+        headers=alpha,
+        json={"status": "Applied"},
+    )
+    assert link_resp.status_code == 200, link_resp.text
+    app_id = link_resp.json()["id"]
+    assert link_resp.json()["tailored_export_id"] == export_id
+
+    root = Path(main.object_storage.root)
+    disk_files_before = [p for p in root.rglob("*") if p.is_file()]
+    assert len(disk_files_before) == 2
+
+    # Fail-closed check on ApplicationsRepository.clear_tailored_export_references
+    with pytest.raises(ValueError):
+        main.storage.applications.clear_tailored_export_references("", [export_id])
+    assert main.storage.applications.clear_tailored_export_references(alpha_user["id"], []) == 0
+
+    # Cross-tenant delete must return 404 and leave Alpha's blobs, attachments, and app link untouched
+    beta_del = client.delete(f"/api/tailor/drafts/{draft_id}", headers=beta)
+    assert beta_del.status_code == 404, beta_del.text
+    assert main.storage.tailor.get_draft(alpha_user["id"], draft_id) is not None
+    assert main.storage.get_attachment(docx_att_id, user_id=alpha_user["id"]) is not None
+    assert main.storage.get_attachment(pdf_att_id, user_id=alpha_user["id"]) is not None
+    assert len([p for p in root.rglob("*") if p.is_file()]) == 2
+    app_still_linked = main.storage.applications.get_application(
+        app_id, user_id=alpha_user["id"]
+    )
+    assert app_still_linked is not None and app_still_linked.tailored_export_id == export_id
+
+    # Owner delete removes blobs, attachment rows (freeing quota), export row, and clears app link
+    alpha_del = client.delete(f"/api/tailor/drafts/{draft_id}", headers=alpha)
+    assert alpha_del.status_code == 200, alpha_del.text
+    assert alpha_del.json() == {"success": True}
+
+    assert main.storage.tailor.get_draft(alpha_user["id"], draft_id) is None
+    assert main.storage.tailor.list_exports(alpha_user["id"]) == []
+    assert main.storage.get_attachment(docx_att_id, user_id=alpha_user["id"]) is None
+    assert main.storage.get_attachment(pdf_att_id, user_id=alpha_user["id"]) is None
+    with main.storage._get_cursor() as cur:
+        cur.execute(
+            main.storage._format_sql("SELECT COUNT(*) FROM attachments WHERE user_id = ?"),
+            (alpha_user["id"],),
+        )
+        assert cur.fetchone()[0] == 0
+
+    disk_files_after = [p for p in root.rglob("*") if p.is_file()] if root.exists() else []
+    assert disk_files_after == []
+
+    unlinked_app = main.storage.applications.get_application(
+        app_id, user_id=alpha_user["id"]
+    )
+    assert unlinked_app is not None
+    assert unlinked_app.tailored_export_id is None
+
+
+def test_delete_job_cleans_up_export_blobs_attachments_and_application_links(
+    two_users, monkeypatch
+):
+    client, alpha, beta = two_users
+    alpha_user = main.storage.get_user_by_email("alpha@example.test")
+    seeded = _seed_user_draft(alpha_user["id"], ready=True)
+    posting_id = seeded["posting"].id
+    draft_1 = seeded["draft"]
+    monkeypatch.setattr(tailor_router, "_get_pdf_renderer", lambda: _fake_pdf_renderer)
+
+    # Create a second draft under the same job posting to verify multi-draft cleanup
+    draft_2 = main.storage.tailor.create_draft(
+        alpha_user["id"],
+        job_posting_id=posting_id,
+        vault_hash=draft_1.vault_hash,
+        template_id="modern_minimal",
+        sections=draft_1.sections,
+        section_status=draft_1.section_status,
+    )
+
+    exp_1 = client.post(f"/api/tailor/drafts/{draft_1.id}/export", headers=alpha)
+    assert exp_1.status_code == 200, exp_1.text
+    exp_1_obj = exp_1.json()["export"]
+
+    exp_2 = client.post(f"/api/tailor/drafts/{draft_2.id}/export", headers=alpha)
+    assert exp_2.status_code == 200, exp_2.text
+    exp_2_obj = exp_2.json()["export"]
+
+    # Link both exports to two separate tracker applications
+    app_1 = client.post(
+        f"/api/tailor/exports/{exp_1_obj['id']}/link-application",
+        headers=alpha,
+        json={"status": "Applied"},
+    ).json()
+    app_2 = main.storage.applications.add_application(
+        ApplicationCreate(
+            company="Affirm Secondary",
+            role="Backend Engineer",
+            status=ApplicationStatus.WISHLIST,
+            url="https://jobs.affirm.test/backend-2",
+            tailored_export_id=exp_2_obj["id"],
+        ),
+        user_id=alpha_user["id"],
+    )
+    assert app_1["tailored_export_id"] == exp_1_obj["id"]
+    assert app_2.tailored_export_id == exp_2_obj["id"]
+
+    root = Path(main.object_storage.root)
+    assert len([p for p in root.rglob("*") if p.is_file()]) == 4
+
+    # Cross-tenant job delete returns 404 without disturbing Alpha's resources
+    beta_del = client.delete(f"/api/v3/jobs/{posting_id}", headers=beta)
+    assert beta_del.status_code == 404, beta_del.text
+    assert main.storage.jobs.get_posting(alpha_user["id"], posting_id) is not None
+    assert len(main.storage.tailor.list_drafts(alpha_user["id"], job_posting_id=posting_id)) == 2
+    assert len(main.storage.tailor.list_exports(alpha_user["id"])) == 2
+    assert len([p for p in root.rglob("*") if p.is_file()]) == 4
+
+    # Owner job delete cleans up all blobs, attachments, app links, and cascades drafts/exports
+    alpha_del = client.delete(f"/api/v3/jobs/{posting_id}", headers=alpha)
+    assert alpha_del.status_code == 200, alpha_del.text
+    assert alpha_del.json() == {"success": True}
+
+    assert main.storage.jobs.get_posting(alpha_user["id"], posting_id) is None
+    assert main.storage.tailor.list_drafts(alpha_user["id"], job_posting_id=posting_id) == []
+    assert main.storage.tailor.list_exports(alpha_user["id"]) == []
+    with main.storage._get_cursor() as cur:
+        cur.execute(
+            main.storage._format_sql("SELECT COUNT(*) FROM attachments WHERE user_id = ?"),
+            (alpha_user["id"],),
+        )
+        assert cur.fetchone()[0] == 0
+
+    disk_files_after = [p for p in root.rglob("*") if p.is_file()] if root.exists() else []
+    assert disk_files_after == []
+
+    reloaded_app_1 = main.storage.applications.get_application(
+        app_1["id"], user_id=alpha_user["id"]
+    )
+    reloaded_app_2 = main.storage.applications.get_application(
+        app_2.id, user_id=alpha_user["id"]
+    )
+    assert reloaded_app_1 is not None and reloaded_app_1.tailored_export_id is None
+    assert reloaded_app_2 is not None and reloaded_app_2.tailored_export_id is None
