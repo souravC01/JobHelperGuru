@@ -162,7 +162,14 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "X-Fallback-Generated"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Fallback-Generated",
+        "X-Page-Count",
+        "X-Fill-Ratio",
+        "X-Template-Id",
+        "X-Trimmed-Bullets",
+    ],
 )
 
 
@@ -745,12 +752,18 @@ def get_applications(current_user: User = Depends(get_current_user)):
 
 @app.post("/api/applications", response_model=Application)
 def add_application(req: ApplicationCreate, current_user: User = Depends(get_current_user)):
-    return storage.add_application(req, user_id=current_user.id)
+    try:
+        return storage.add_application(req, user_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.patch("/api/applications/{app_id}", response_model=Application)
 def update_application(app_id: str, req: ApplicationUpdate, current_user: User = Depends(get_current_user)):
-    updated = storage.update_application(app_id, req, user_id=current_user.id)
+    try:
+        updated = storage.update_application(app_id, req, user_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not updated:
         raise HTTPException(status_code=404, detail="Application not found.")
     return updated

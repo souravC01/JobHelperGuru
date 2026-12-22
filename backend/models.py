@@ -28,6 +28,7 @@ class Application(BaseModel):
     follow_up_date: Optional[str] = ""
     notes: Optional[str] = ""
     best_resume_id: Optional[str] = None
+    tailored_export_id: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now().isoformat())
 
@@ -45,6 +46,7 @@ class ApplicationCreate(BaseModel):
     follow_up_date: Optional[str] = ""
     notes: Optional[str] = ""
     best_resume_id: Optional[str] = None
+    tailored_export_id: Optional[str] = None
 
 
 class ApplicationUpdate(BaseModel):
@@ -60,6 +62,7 @@ class ApplicationUpdate(BaseModel):
     follow_up_date: Optional[str] = None
     notes: Optional[str] = None
     best_resume_id: Optional[str] = None
+    tailored_export_id: Optional[str] = None
 
     @field_validator("company", "role", "status", "required_skills", "ats_keywords", mode="before")
     @classmethod
